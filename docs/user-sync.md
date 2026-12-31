@@ -1,5 +1,7 @@
 # Acceptance test for the user replica
 
+This is the full-scan reference test. Its exact row counts remain mandatory for the baseline. The [incremental tests](source-checkpoints.md) reuse the same rows and measure range transfers separately.
+
 From a clean checkout with uv, a working local Docker command and network access for first downloads, run exactly
 
 ```sh
@@ -48,7 +50,7 @@ INSERT INTO public."user" (id, email, display_name, active)
 VALUES (9, 'zoe@example.test', 'Zoë', FALSE);
 ```
 
-Step 5 preserves Ada exactly. The final target equals the step 4 snapshot. This is intentional drift. The first milestone covers steps 1–4. Make step 5 mandatory before declaring the suite complete.
+Step 5 preserves Ada exactly. The final target equals the step 4 snapshot. This is intentional drift. T003 covers steps 1–4. T005 adds step 5 before the first milestone closes.
 
 ## Independent checks
 

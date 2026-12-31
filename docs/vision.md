@@ -1,7 +1,9 @@
-# Tollipon
+# One source, independent replicas
 
-Make database migrations and downstream replicas independently verifiable. A developer should be able to reproduce a discrepancy on a small dataset without access to the original host.
+Tollipon should let a developer migrate a table or refresh downstream copies without installing a change feed on the source. The source is authoritative. A migration and an edge replica use the same one-way operation. Bidirectional synchronization and conflict resolution are outside the project scope.
 
-The first demonstration copies a keyed table from PostgreSQL to a local DuckDB file. The second repeats the experiment from SQL Server on Linux to PostgreSQL. Both operate on a stable source during each run.
+Start with a PostgreSQL table and a local DuckDB file. Prove the values survive the trip, including NULL, Unicode and signed integer boundaries. Then reduce transfer by saving the source ranges each replica has applied. A second destination must bootstrap independently even if another replica is current.
 
-Success means the destination matches the supported source projection, a repeat run writes zero rows, and an interrupted run can be retried safely. Defer live consistency, bidirectional writes and automatic schema migration.
+Success on an unchanged incremental run means zero source data rows transferred and zero replica row writes. Measure the cost of reading the source separately. A failed run must be safe to retry. An operator can request an independent audit when exact destination contents matter.
+
+See the [roadmap](roadmap.md) and [one-way replication decision](decisions/0001-one-way-replication.md).
