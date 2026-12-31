@@ -1,9 +1,10 @@
-# Proposed POC architecture
+# First working sync
 
-A source adapter reads a stable table ordered by integer primary key. A destination adapter reads the same logical projection. A comparator emits inserts, updates and destination-only keys. A writer applies inserts and updates in a transaction. The verifier reopens the destination and independently compares ordered values.
+See the [executable acceptance criteria](user-sync.md) for values and counts. The first production entry point is Python. Keep Docker, seeding and expected results in tests.
 
-Start with signed 64-bit id and nullable Unicode text payload. Preserve whitespace, case, empty strings and NULL. Restrict fixtures to Unicode scalar values excluding NUL. Compare text exactly. Report destination-only keys as drift and leave them untouched. An exact match requires zero drift.
+- src/tollipon/users.py exports sync_users(source, target) and an immutable SyncResult(inserted, updated, unchanged, destination_only) of integer counts. Accept an open psycopg connection and a pathlib.Path. The caller owns the source connection. The function opens and closes DuckDB on every call.
+- Read the stable source once in id order. Use a single destination writer and transaction. Create the target if absent. Compare complete ordered tuples by id in memory for this small baseline. Insert missing keys and update only changed rows with bound values. Report extra target keys by count and leave them untouched. Commit before returning. Roll back and propagate errors.
+- Verification belongs to an independent reader in pytest. Compare exact typed values after reopening the file. Record reads separately from writes when benchmarking. This baseline reads every source row even on an unchanged run.
+- Keep the fixed schema until a second table justifies generalization. Defer change feeds, hashing, live source consistency and resumable checkpoints. Safe retry here means restarting the small transaction.
 
-Use a full scan as a measurable baseline. Later compare range fingerprints against this oracle. Define canonical bytes and shared test vectors before introducing cross-engine hashing.
-
-Docker Compose runs PostgreSQL and an optional SQL Server Developer service. Run DuckDB embedded in the test process with a unique file per run. Separate jobs by Compose project, ports, volumes and temporary directory. Assign SQL Server jobs to native x86-64 Linux hosts. Keep any host scheduler replaceable.
+Use a local Docker daemon for PostgreSQL and embedded DuckDB. Reserve Compose for the optional SQL Server work.
