@@ -21,7 +21,7 @@ from tests.integration.mssql_fixture import (
     driver_versions,
 )
 
-pytestmark = pytest.mark.mssql
+pytestmark = [pytest.mark.integration, pytest.mark.mssql]
 
 SMOKE_RECORD_ENV = "TOLLIPON_MSSQL_SMOKE_RECORD"
 SMOKE_HOLD_ENV = "TOLLIPON_MSSQL_SMOKE_HOLD"
@@ -35,6 +35,7 @@ def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
 

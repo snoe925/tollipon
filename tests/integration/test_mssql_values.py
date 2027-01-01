@@ -6,7 +6,7 @@ import pytest
 
 from tests.integration.mssql_fixture import DATABASE_NAME, MssqlHandle
 
-pytestmark = pytest.mark.mssql
+pytestmark = [pytest.mark.integration, pytest.mark.mssql]
 
 # Independent literals. Do not derive these from production conversion code.
 UNICODE_CASES: tuple[tuple[int, str | None, bool], ...] = (

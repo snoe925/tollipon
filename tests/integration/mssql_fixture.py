@@ -32,6 +32,7 @@ READY_DEADLINE_SECONDS = 90.0
 POLL_INTERVAL_SECONDS = 0.5
 LOGIN_TIMEOUT_SECONDS = 5
 QUERY_TIMEOUT_SECONDS = 15
+DOCKER_TIMEOUT_SECONDS = 30.0
 MSSQL_CONTAINER_PORT = "1433"
 ADMIN_USER = "sa"
 MUTATION_USER = "tollipon_mutator"
@@ -47,6 +48,8 @@ TEST_PASSWORD_ENV = "TOLLIPON_MSSQL_TEST_PASSWORD"
 # Parent-private path. The fixture publishes its generated name here before
 # Docker run so a parent can clean up after a pre-ready timeout.
 OWNERSHIP_RECORD_ENV = "TOLLIPON_MSSQL_OWNERSHIP_RECORD"
+# Test-only injected failure stage for credential-omission probes.
+FAIL_STAGE_ENV = "TOLLIPON_MSSQL_FAIL_STAGE"
 OWNER_LABEL = "tollipon.mssql-owner"
 _PASSWORD_SYMBOLS = "!@#$%^*-_"
 
@@ -56,10 +59,20 @@ class MssqlFixtureError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ContainerIdentity:
+    """Immutable Docker identity plus the fixture ownership label."""
+
+    container_id: str
+    name: str
+    token: str
+
+
+@dataclass(frozen=True)
 class MssqlHandle:
     """Identity of the disposable SQL Server container owned by this fixture."""
 
     name: str
+    container_id: str
     port: int
     database: str
     product_version: str
@@ -151,7 +164,7 @@ def _docker(
         check=check,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=DOCKER_TIMEOUT_SECONDS if timeout is None else timeout,
         env=env,
     )
 
@@ -160,120 +173,178 @@ def _combined_output(result: subprocess.CompletedProcess[str]) -> str:
     return f"{result.stdout or ''}{result.stderr or ''}"
 
 
-def _container_logs(name: str, *secrets_to_hide: str) -> str:
-    try:
-        result = _docker(["logs", name], check=False, timeout=10)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return ""
-    return _sanitize(_combined_output(result), *secrets_to_hide).strip()
-
-
 def _missing_container(detail: str) -> bool:
     lowered = detail.lower()
     return "no such container" in lowered or "no such object" in lowered
 
 
-def _inspect_owner_token(name: str, *secrets_to_hide: str) -> str | None:
-    """Return this container's owner token, or None if the container is absent."""
+def _inspect_identity(ref: str, *secrets_to_hide: str) -> ContainerIdentity | None:
+    """Return id, name and owner token, or None if the container is absent."""
     try:
-        result = _docker(["inspect", name], check=False, timeout=15)
-    except FileNotFoundError as exc:
+        result = _docker(["inspect", ref], check=False, timeout=15)
+    except FileNotFoundError:
         raise MssqlFixtureError(
-            f"Docker is required to inspect SQL Server container {name}."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
+            f"Docker is required to inspect SQL Server container {ref}."
+        ) from None
+    except subprocess.TimeoutExpired:
         raise MssqlFixtureError(
-            f"Timed out inspecting SQL Server container {name}."
-        ) from exc
+            f"Timed out inspecting SQL Server container {ref}."
+        ) from None
+    except Exception as exc:  # noqa: BLE001
+        raise MssqlFixtureError(
+            f"Failed to inspect SQL Server container {ref}: "
+            f"{_sanitize(str(exc), *secrets_to_hide)}"
+        ) from None
     if result.returncode == 0:
         try:
             payload = json.loads(result.stdout)
-            labels = payload[0].get("Config", {}).get("Labels") or {}
-        except (json.JSONDecodeError, IndexError, AttributeError, TypeError) as exc:
+            record = payload[0]
+            container_id = record.get("Id")
+            name = str(record.get("Name") or ref).lstrip("/")
+            labels = record.get("Config", {}).get("Labels") or {}
+        except (json.JSONDecodeError, IndexError, AttributeError, TypeError):
             raise MssqlFixtureError(
-                f"Failed to read ownership label for SQL Server container {name}."
-            ) from exc
+                f"Failed to read ownership metadata for SQL Server container {ref}."
+            ) from None
+        if not isinstance(container_id, str) or not container_id:
+            raise MssqlFixtureError(
+                f"Failed to read immutable id for SQL Server container {ref}."
+            )
         token = labels.get(OWNER_LABEL)
-        return token if isinstance(token, str) else ""
+        return ContainerIdentity(
+            container_id=container_id,
+            name=name,
+            token=token if isinstance(token, str) else "",
+        )
     detail = _sanitize(_combined_output(result), *secrets_to_hide)
     if _missing_container(detail):
         return None
     raise MssqlFixtureError(
-        f"Failed to inspect SQL Server container {name}: {detail}".rstrip()
+        f"Failed to inspect SQL Server container {ref}: {detail}".rstrip()
     )
+
+
+def _owned_identity(
+    ref: str, owner_token: str, *secrets_to_hide: str
+) -> ContainerIdentity | None:
+    identity = _inspect_identity(ref, *secrets_to_hide)
+    if identity is None:
+        return None
+    if not owner_token or identity.token != owner_token:
+        return None
+    return identity
+
+
+def _container_logs(
+    name: str, owner_token: str, *secrets_to_hide: str
+) -> str:
+    """Read logs only after verifying this run owns the container."""
+    try:
+        identity = _owned_identity(name, owner_token, *secrets_to_hide)
+    except MssqlFixtureError:
+        return ""
+    if identity is None:
+        return ""
+    try:
+        result = _docker(["logs", identity.container_id], check=False, timeout=10)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    return _sanitize(_combined_output(result), *secrets_to_hide).strip()
 
 
 def _remove_container(
     name: str, owner_token: str = "", *secrets_to_hide: str
 ) -> None:
-    """Remove this container only when its ownership label matches this run."""
-    current = _inspect_owner_token(name, *secrets_to_hide)
-    if current is None:
+    """Remove this container by immutable id after verifying the owner label."""
+    identity = _owned_identity(name, owner_token, *secrets_to_hide)
+    if identity is None:
         return
-    if not owner_token or current != owner_token:
+    _remove_container_id(identity.container_id, owner_token, *secrets_to_hide)
+
+
+def _remove_container_id(
+    container_id: str, owner_token: str, *secrets_to_hide: str
+) -> None:
+    identity = _owned_identity(container_id, owner_token, *secrets_to_hide)
+    if identity is None:
         return
     try:
-        result = _docker(["rm", "-f", "-v", name], check=False, timeout=30)
-    except FileNotFoundError as exc:
+        result = _docker(
+            ["rm", "-f", "-v", identity.container_id], check=False, timeout=30
+        )
+    except FileNotFoundError:
         raise MssqlFixtureError(
-            f"Docker is required to remove SQL Server container {name}."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
+            f"Docker is required to remove SQL Server container {identity.container_id}."
+        ) from None
+    except subprocess.TimeoutExpired:
         raise MssqlFixtureError(
-            f"Timed out removing SQL Server container {name}."
-        ) from exc
+            f"Timed out removing SQL Server container {identity.container_id}."
+        ) from None
     if result.returncode == 0:
         return
     detail = _sanitize(_combined_output(result), *secrets_to_hide)
     if _missing_container(detail):
         return
     raise MssqlFixtureError(
-        f"Failed to remove SQL Server container {name}: {detail}".rstrip()
+        f"Failed to remove SQL Server container {identity.container_id}: {detail}".rstrip()
     )
 
 
 def _require_docker(deadline: float, *secrets_to_hide: str) -> None:
     try:
         _docker(["version"], timeout=_remaining(deadline))
-    except FileNotFoundError as exc:
+    except FileNotFoundError:
         raise MssqlFixtureError(
             "Docker is required for SQL Server tests; "
             "install Docker and ensure the docker command is on PATH."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
+        ) from None
+    except subprocess.TimeoutExpired:
         raise MssqlFixtureError(
             "Docker did not respond before the SQL Server startup deadline."
-        ) from exc
+        ) from None
     except subprocess.CalledProcessError as exc:
         detail = _sanitize(_combined_output(exc), *secrets_to_hide)
         raise MssqlFixtureError(
             "Docker is installed but the daemon is unavailable. "
             f"Start Docker and retry.\n{detail}"
-        ) from exc
+        ) from None
 
 
 def _ensure_image(deadline: float, *secrets_to_hide: str) -> None:
-    inspect = _docker(
-        ["image", "inspect", IMAGE], check=False, timeout=_remaining(deadline)
-    )
+    try:
+        inspect = _docker(
+            ["image", "inspect", IMAGE], check=False, timeout=_remaining(deadline)
+        )
+    except subprocess.TimeoutExpired:
+        raise MssqlFixtureError(
+            f"Timed out inspecting {IMAGE} before the SQL Server startup deadline."
+        ) from None
     if inspect.returncode == 0:
         return
     try:
         _docker(["pull", IMAGE], timeout=_remaining(deadline))
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         raise MssqlFixtureError(
             f"Timed out pulling {IMAGE} before the SQL Server startup deadline."
-        ) from exc
+        ) from None
     except subprocess.CalledProcessError as exc:
         detail = _sanitize(_combined_output(exc), *secrets_to_hide)
-        raise MssqlFixtureError(f"Failed to pull {IMAGE}.\n{detail}") from exc
+        raise MssqlFixtureError(f"Failed to pull {IMAGE}.\n{detail}") from None
 
 
 def image_digest() -> str:
-    result = _docker(
-        ["image", "inspect", IMAGE, "--format", "{{index .RepoDigests 0}}"],
-        timeout=15,
-    )
+    try:
+        result = _docker(
+            ["image", "inspect", IMAGE, "--format", "{{index .RepoDigests 0}}"],
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        raise MssqlFixtureError(f"Timed out inspecting digest for {IMAGE}.") from None
+    except subprocess.CalledProcessError as exc:
+        detail = _sanitize(_combined_output(exc))
+        raise MssqlFixtureError(
+            f"Failed to inspect digest for {IMAGE}: {detail}"
+        ) from None
     digest = result.stdout.strip()
     if IMAGE_DIGEST not in digest:
         raise MssqlFixtureError(
@@ -282,29 +353,36 @@ def image_digest() -> str:
     return IMAGE_DIGEST
 
 
-def _published_port(name: str, deadline: float, *secrets_to_hide: str) -> int:
+def _published_port(
+    name: str, owner_token: str, deadline: float, *secrets_to_hide: str
+) -> int:
+    identity = _owned_identity(name, owner_token, *secrets_to_hide)
+    if identity is None:
+        raise MssqlFixtureError(
+            f"Owned SQL Server container {name} disappeared before port lookup."
+        )
     try:
         result = _docker(
-            ["port", name, MSSQL_CONTAINER_PORT],
+            ["port", identity.container_id, MSSQL_CONTAINER_PORT],
             timeout=_remaining(deadline),
         )
-    except subprocess.TimeoutExpired as exc:
-        logs = _container_logs(name, *secrets_to_hide)
+    except subprocess.TimeoutExpired:
+        logs = _container_logs(name, owner_token, *secrets_to_hide)
         raise MssqlFixtureError(
             f"Timed out reading the published port for {name}.\nLogs:\n{logs}"
-        ) from exc
+        ) from None
     except subprocess.CalledProcessError as exc:
-        logs = _container_logs(name, *secrets_to_hide)
+        logs = _container_logs(name, owner_token, *secrets_to_hide)
         detail = _sanitize(_combined_output(exc), *secrets_to_hide)
         raise MssqlFixtureError(
             f"Failed to read the published port for {name}: {detail}\nLogs:\n{logs}"
-        ) from exc
+        ) from None
 
     for line in result.stdout.splitlines():
         mapping = line.strip()
         if mapping.startswith("127.0.0.1:"):
             return int(mapping.rsplit(":", 1)[1])
-    logs = _container_logs(name, *secrets_to_hide)
+    logs = _container_logs(name, owner_token, *secrets_to_hide)
     detail = _sanitize(result.stdout, *secrets_to_hide)
     raise MssqlFixtureError(
         f"Container {name} did not publish 127.0.0.1:{MSSQL_CONTAINER_PORT}. "
@@ -319,21 +397,25 @@ def _connect(
     database: str,
 ) -> Any:
     pymssql = _require_pymssql()
-    return pymssql.connect(
-        server="127.0.0.1",
-        port=str(port),
-        user=user,
-        password=password,
-        database=database,
-        login_timeout=LOGIN_TIMEOUT_SECONDS,
-        timeout=QUERY_TIMEOUT_SECONDS,
-        charset="UTF-8",
-        autocommit=True,
-    )
+    try:
+        return pymssql.connect(
+            server="127.0.0.1",
+            port=str(port),
+            user=user,
+            password=password,
+            database=database,
+            login_timeout=LOGIN_TIMEOUT_SECONDS,
+            timeout=QUERY_TIMEOUT_SECONDS,
+            charset="UTF-8",
+            autocommit=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        message = f"SQL Server login failed for {user}: {_sanitize(str(exc), password)}"
+        password = ""
+        raise MssqlFixtureError(message) from None
 
 
-def _wait_until_ready(name: str, port: int, password: str) -> Any:
-    pymssql = _require_pymssql()
+def _wait_until_ready(name: str, port: int, password: str, owner_token: str) -> Any:
     deadline = time.monotonic() + READY_DEADLINE_SECONDS
     last_error: BaseException | None = None
     while time.monotonic() < deadline:
@@ -346,14 +428,15 @@ def _wait_until_ready(name: str, port: int, password: str) -> Any:
             if row is not None and row[0] == 1:
                 return conn
             conn.close()
-        except (pymssql.Error, OSError) as exc:
+        except (MssqlFixtureError, OSError) as exc:
             last_error = exc
             if conn is not None:
                 conn.close()
         time.sleep(POLL_INTERVAL_SECONDS)
 
-    logs = _container_logs(name, password)
+    logs = _container_logs(name, owner_token, password)
     detail = _sanitize(str(last_error), password) if last_error else "no response"
+    password = ""
     raise MssqlFixtureError(
         f"SQL Server container {name} did not answer SELECT 1 within "
         f"{READY_DEADLINE_SECONDS:.0f}s: {detail}\nLogs:\n{logs}"
@@ -362,13 +445,14 @@ def _wait_until_ready(name: str, port: int, password: str) -> Any:
 
 def _start_container(
     name: str, password: str, owner_token: str, deadline: float
-) -> None:
+) -> str:
     run_env = os.environ.copy()
     run_env[ACCEPT_EULA_ENV] = ACCEPT_EULA_VALUE
     run_env["MSSQL_SA_PASSWORD"] = password
     run_env["MSSQL_PID"] = "Developer"
     try:
-        _docker(
+        _inject_failure("start", password)
+        result = _docker(
             [
                 "run",
                 "--detach",
@@ -389,29 +473,55 @@ def _start_container(
             timeout=_remaining(deadline),
             env=run_env,
         )
-    except subprocess.TimeoutExpired as exc:
-        logs = _container_logs(name, password)
+    except subprocess.TimeoutExpired:
+        logs = _container_logs(name, owner_token, password)
+        password = ""
         raise MssqlFixtureError(
             f"Timed out starting SQL Server container {name}.\nLogs:\n{logs}"
-        ) from exc
+        ) from None
     except subprocess.CalledProcessError as exc:
-        logs = _container_logs(name, password)
+        logs = _container_logs(name, owner_token, password)
         detail = _sanitize(_combined_output(exc), password)
+        password = ""
+        run_env["MSSQL_SA_PASSWORD"] = ""
         raise MssqlFixtureError(
             f"Failed to start SQL Server container {name}: {detail}\nLogs:\n{logs}"
-        ) from exc
+        ) from None
+    except MssqlFixtureError:
+        password = ""
+        run_env["MSSQL_SA_PASSWORD"] = ""
+        raise
+    container_id = (result.stdout or "").strip()
+    try:
+        _inject_failure("inspect", password)
+        identity = _owned_identity(name, owner_token, password)
+    except MssqlFixtureError:
+        password = ""
+        run_env["MSSQL_SA_PASSWORD"] = ""
+        raise
+    if identity is None:
+        password = ""
+        run_env["MSSQL_SA_PASSWORD"] = ""
+        raise MssqlFixtureError(
+            f"Started SQL Server container {name} is missing the ownership label."
+        )
+    password = ""
+    run_env["MSSQL_SA_PASSWORD"] = ""
+    return identity.container_id or container_id
 
 
-def _publish_ownership_record(name: str, owner_token: str) -> None:
+def _publish_ownership_record(
+    name: str, owner_token: str, container_id: str = ""
+) -> None:
     record_path = os.environ.get(OWNERSHIP_RECORD_ENV)
     if not record_path:
         return
     target = Path(record_path)
     temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(
-        json.dumps({"name": name, "token": owner_token}),
-        encoding="utf-8",
-    )
+    payload = {"name": name, "token": owner_token}
+    if container_id:
+        payload["id"] = container_id
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
     temporary.replace(target)
 
 
@@ -427,7 +537,11 @@ def _password_meets_policy(password: str) -> bool:
     if sum(classes) < 3:
         return False
     lowered = password.lower()
-    return "sa" not in lowered and MUTATION_USER not in lowered and REPLICATION_USER not in lowered
+    return (
+        "sa" not in lowered
+        and MUTATION_USER not in lowered
+        and REPLICATION_USER not in lowered
+    )
 
 
 def generate_password() -> str:
@@ -443,25 +557,77 @@ def _sql_nvarchar(value: str) -> str:
     return "N'" + value.replace("'", "''") + "'"
 
 
-def _execute(conn: Any, sql: str, params: tuple[object, ...] | None = None) -> None:
-    with conn.cursor() as cur:
-        if params is None:
-            cur.execute(sql)
-        else:
-            cur.execute(sql, params)
+def _inject_failure(stage: str, password: str) -> None:
+    if os.environ.get(FAIL_STAGE_ENV) != stage:
+        return
+    message = _sanitize(
+        f"injected {stage} failure password={password} "
+        f"MSSQL_SA_PASSWORD={password}",
+        password,
+    )
+    password = ""
+    raise MssqlFixtureError(message)
 
 
-def _fetchone(conn: Any, sql: str, params: tuple[object, ...] | None = None) -> Any:
-    with conn.cursor() as cur:
-        if params is None:
-            cur.execute(sql)
-        else:
-            cur.execute(sql, params)
-        return cur.fetchone()
+def _execute(
+    conn: Any,
+    sql: str,
+    params: tuple[object, ...] | None = None,
+    *,
+    secrets_to_hide: tuple[str, ...] = (),
+    stage: str = "",
+) -> None:
+    try:
+        if stage:
+            _inject_failure(stage, secrets_to_hide[0] if secrets_to_hide else "")
+        with conn.cursor() as cur:
+            if params is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, params)
+    except Exception as exc:  # noqa: BLE001
+        detail = _sanitize(str(exc), *secrets_to_hide)
+        if "PASSWORD" in sql.upper():
+            detail = "credential-bearing SQL Server statement failed"
+            if secrets_to_hide:
+                detail = _sanitize(
+                    f"{detail}: {_sanitize(str(exc), *secrets_to_hide)}",
+                    *secrets_to_hide,
+                )
+        secrets_to_hide = ()
+        sql = ""
+        raise MssqlFixtureError(
+            f"SQL Server fixture statement failed: {detail}"
+        ) from None
 
 
-def _product_version(conn: Any) -> str:
-    row = _fetchone(conn, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128))")
+def _fetchone(
+    conn: Any,
+    sql: str,
+    params: tuple[object, ...] | None = None,
+    *,
+    secrets_to_hide: tuple[str, ...] = (),
+) -> Any:
+    try:
+        with conn.cursor() as cur:
+            if params is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, params)
+            return cur.fetchone()
+    except Exception as exc:  # noqa: BLE001
+        raise MssqlFixtureError(
+            "SQL Server fixture query failed: "
+            f"{_sanitize(str(exc), *secrets_to_hide)}"
+        ) from None
+
+
+def _product_version(conn: Any, *secrets_to_hide: str) -> str:
+    row = _fetchone(
+        conn,
+        "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128))",
+        secrets_to_hide=secrets_to_hide,
+    )
     if row is None or not isinstance(row[0], str):
         raise MssqlFixtureError("SQL Server did not report a product version.")
     version = row[0]
@@ -478,16 +644,135 @@ def _provision(
     admin_password: str,
     mutation_password: str,
     replication_password: str,
+    opened: list[tuple[Any, str, str]],
 ) -> tuple[Any, Any, Any, str]:
-    product_version = _product_version(master)
+    secrets_to_hide = (admin_password, mutation_password, replication_password)
+    try:
+        return _provision_inner(
+            master,
+            port,
+            admin_password,
+            mutation_password,
+            replication_password,
+            opened,
+            secrets_to_hide,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sanitized = _sanitize_exception(
+            exc, admin_password, mutation_password, replication_password
+        )
+        admin_password = ""
+        mutation_password = ""
+        replication_password = ""
+        secrets_to_hide = ("", "", "")
+        raise sanitized from None
+
+
+def _provision_inner(
+    master: Any,
+    port: int,
+    admin_password: str,
+    mutation_password: str,
+    replication_password: str,
+    opened: list[tuple[Any, str, str]],
+    secrets_to_hide: tuple[str, ...],
+) -> tuple[Any, Any, Any, str]:
+    try:
+        return _provision_steps(
+            master,
+            port,
+            admin_password,
+            mutation_password,
+            replication_password,
+            opened,
+            secrets_to_hide,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sanitized = _sanitize_exception(exc, *secrets_to_hide)
+        admin_password = ""
+        mutation_password = ""
+        replication_password = ""
+        secrets_to_hide = ("", "", "")
+        raise sanitized from None
+
+
+def _provision_steps(
+    master: Any,
+    port: int,
+    admin_password: str,
+    mutation_password: str,
+    replication_password: str,
+    opened: list[tuple[Any, str, str]],
+    secrets_to_hide: tuple[str, ...],
+) -> tuple[Any, Any, Any, str]:
+    try:
+        return _provision_steps_inner(
+            master,
+            port,
+            admin_password,
+            mutation_password,
+            replication_password,
+            opened,
+            secrets_to_hide,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sanitized = _sanitize_exception(exc, *secrets_to_hide)
+        admin_password = ""
+        mutation_password = ""
+        replication_password = ""
+        secrets_to_hide = ("", "", "")
+        raise sanitized from None
+
+
+def _provision_steps_inner(
+    master: Any,
+    port: int,
+    admin_password: str,
+    mutation_password: str,
+    replication_password: str,
+    opened: list[tuple[Any, str, str]],
+    secrets_to_hide: tuple[str, ...],
+) -> tuple[Any, Any, Any, str]:
+    try:
+        return _provision_steps_body(
+            master,
+            port,
+            admin_password,
+            mutation_password,
+            replication_password,
+            opened,
+            secrets_to_hide,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sanitized = _sanitize_exception(exc, *secrets_to_hide)
+        admin_password = ""
+        mutation_password = ""
+        replication_password = ""
+        secrets_to_hide = ("", "", "")
+        raise sanitized from None
+
+
+def _provision_steps_body(
+    master: Any,
+    port: int,
+    admin_password: str,
+    mutation_password: str,
+    replication_password: str,
+    opened: list[tuple[Any, str, str]],
+    secrets_to_hide: tuple[str, ...],
+) -> tuple[Any, Any, Any, str]:
+    product_version = _product_version(master, *secrets_to_hide)
     _execute(
         master,
         f"CREATE DATABASE [{DATABASE_NAME}] COLLATE {DATABASE_COLLATION}",
+        secrets_to_hide=secrets_to_hide,
+        stage="create_database",
     )
     collation_row = _fetchone(
         master,
         "SELECT collation_name, compatibility_level FROM sys.databases WHERE name = %s",
         (DATABASE_NAME,),
+        secrets_to_hide=secrets_to_hide,
     )
     if collation_row is None:
         raise MssqlFixtureError("SQL Server test database was not created.")
@@ -510,6 +795,8 @@ def _provision(
         + ", CHECK_POLICY = ON, DEFAULT_DATABASE = ["
         + DATABASE_NAME
         + "]",
+        secrets_to_hide=secrets_to_hide,
+        stage="create_login",
     )
     _execute(
         master,
@@ -520,21 +807,49 @@ def _provision(
         + ", CHECK_POLICY = ON, DEFAULT_DATABASE = ["
         + DATABASE_NAME
         + "]",
+        secrets_to_hide=secrets_to_hide,
     )
 
+    _inject_failure("admin_connect", admin_password)
     admin = _connect(port, ADMIN_USER, admin_password, DATABASE_NAME)
-    _execute(admin, f"CREATE USER [{MUTATION_USER}] FOR LOGIN [{MUTATION_USER}]")
-    _execute(admin, f"ALTER ROLE db_owner ADD MEMBER [{MUTATION_USER}]")
-    _execute(admin, f"CREATE USER [{REPLICATION_USER}] FOR LOGIN [{REPLICATION_USER}]")
-    _execute(admin, f"ALTER ROLE db_datareader ADD MEMBER [{REPLICATION_USER}]")
+    opened.append((admin, "admin", admin_password))
+    _execute(
+        admin,
+        f"CREATE USER [{MUTATION_USER}] FOR LOGIN [{MUTATION_USER}]",
+        secrets_to_hide=secrets_to_hide,
+        stage="create_user",
+    )
+    _execute(
+        admin,
+        f"ALTER ROLE db_owner ADD MEMBER [{MUTATION_USER}]",
+        secrets_to_hide=secrets_to_hide,
+    )
+    _execute(
+        admin,
+        f"CREATE USER [{REPLICATION_USER}] FOR LOGIN [{REPLICATION_USER}]",
+        secrets_to_hide=secrets_to_hide,
+    )
+    _execute(
+        admin,
+        f"ALTER ROLE db_datareader ADD MEMBER [{REPLICATION_USER}]",
+        secrets_to_hide=secrets_to_hide,
+    )
     _execute(
         admin,
         f"DENY INSERT, UPDATE, DELETE ON SCHEMA::dbo TO [{REPLICATION_USER}]",
+        secrets_to_hide=secrets_to_hide,
     )
+    _inject_failure("mutation_connect", mutation_password)
     mutation = _connect(port, MUTATION_USER, mutation_password, DATABASE_NAME)
+    opened.append((mutation, "mutation", mutation_password))
+    _inject_failure("replication_connect", replication_password)
     replication = _connect(
         port, REPLICATION_USER, replication_password, DATABASE_NAME
     )
+    opened.append((replication, "replication", replication_password))
+    admin_password = ""
+    mutation_password = ""
+    replication_password = ""
     return admin, mutation, replication, product_version
 
 
@@ -543,11 +858,11 @@ def _close_connection(conn: Any, password: str, label: str) -> None:
         return
     try:
         conn.close()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         raise MssqlFixtureError(
             f"Failed to close the SQL Server {label} connection: "
             f"{_sanitize(str(exc), password)}"
-        ) from exc
+        ) from None
 
 
 def _raise_with_cleanup(
@@ -568,6 +883,22 @@ def _raise_with_cleanup(
     )
 
 
+def _sanitize_exception(
+    exc: BaseException, *secrets_to_hide: str
+) -> BaseException:
+    if isinstance(exc, MssqlFixtureError):
+        message = _sanitize(str(exc), *secrets_to_hide)
+        if message == str(exc):
+            return exc
+        return MssqlFixtureError(message)
+    if isinstance(exc, BaseExceptionGroup):
+        return BaseExceptionGroup(
+            _sanitize(str(exc), *secrets_to_hide),
+            [_sanitize_exception(nested, *secrets_to_hide) for nested in exc.exceptions],
+        )
+    return MssqlFixtureError(_sanitize(str(exc), *secrets_to_hide))
+
+
 @contextmanager
 def mssql_container() -> Iterator[MssqlHandle]:
     """Start one uniquely named SQL Server container and always clean it up."""
@@ -579,28 +910,34 @@ def mssql_container() -> Iterator[MssqlHandle]:
     mutation_password = generate_password()
     replication_password = generate_password()
     secrets_to_hide = (admin_password, mutation_password, replication_password)
-    master: Any | None = None
-    admin: Any | None = None
-    mutation: Any | None = None
-    replication: Any | None = None
+    opened: list[tuple[Any, str, str]] = []
+    container_id = ""
     _publish_ownership_record(name, owner_token)
     try:
         startup_deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
         _require_docker(startup_deadline, *secrets_to_hide)
         _ensure_image(startup_deadline, *secrets_to_hide)
         digest = image_digest()
-        _start_container(name, admin_password, owner_token, startup_deadline)
-        port = _published_port(name, startup_deadline, *secrets_to_hide)
-        master = _wait_until_ready(name, port, admin_password)
+        container_id = _start_container(
+            name, admin_password, owner_token, startup_deadline
+        )
+        _publish_ownership_record(name, owner_token, container_id)
+        port = _published_port(
+            name, owner_token, startup_deadline, *secrets_to_hide
+        )
+        master = _wait_until_ready(name, port, admin_password, owner_token)
+        opened.append((master, "admin", admin_password))
         admin, mutation, replication, product_version = _provision(
             master,
             port,
             admin_password,
             mutation_password,
             replication_password,
+            opened,
         )
         yield MssqlHandle(
             name=name,
+            container_id=container_id,
             port=port,
             database=DATABASE_NAME,
             product_version=product_version,
@@ -609,26 +946,31 @@ def mssql_container() -> Iterator[MssqlHandle]:
             mutation=mutation,
             replication=replication,
         )
+    except Exception as exc:  # noqa: BLE001
+        raise _sanitize_exception(exc, *secrets_to_hide) from None
     finally:
         primary = sys.exception()
         cleanup_errors: list[BaseException] = []
-        for conn, label, password in (
-            (replication, "replication", replication_password),
-            (mutation, "mutation", mutation_password),
-            (admin, "admin", admin_password),
-            (master, "admin", admin_password),
-        ):
+        for conn, label, password in reversed(opened):
             try:
                 _close_connection(conn, password, label)
-            except MssqlFixtureError as exc:
-                cleanup_errors.append(exc)
+            except MssqlFixtureError as close_exc:
+                cleanup_errors.append(close_exc)
         try:
-            _remove_container(name, owner_token, *secrets_to_hide)
-        except MssqlFixtureError as exc:
-            cleanup_errors.append(exc)
+            if container_id:
+                _remove_container_id(container_id, owner_token, *secrets_to_hide)
+            else:
+                _remove_container(name, owner_token, *secrets_to_hide)
+        except MssqlFixtureError as remove_exc:
+            cleanup_errors.append(remove_exc)
+        conn = None
+        label = ""
+        password = ""
         admin_password = ""
         mutation_password = ""
         replication_password = ""
+        secrets_to_hide = ("", "", "")
+        opened.clear()
         if cleanup_errors:
             _raise_with_cleanup(primary, cleanup_errors)
 

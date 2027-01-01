@@ -42,6 +42,15 @@ def test_default_collection_deselects_mssql_tests() -> None:
     )
 
 
+def test_non_integration_subset_excludes_real_mssql_tests() -> None:
+    result = _pytest(["--collect-only", "-q", "-m", "not integration"])
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert MSSQL_SMOKE not in output
+    assert "test_mssql_select_1_and_cleanup" not in output
+    assert "test_mutation_login_writes_and_replication_login_cannot" not in output
+
+
 def test_run_mssql_without_eula_fails_clearly() -> None:
     if not supported_mssql_host():
         result = _pytest(["--run-mssql", "--collect-only", "-q"])

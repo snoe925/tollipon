@@ -77,7 +77,7 @@ uv run python -m pytest -m "not integration"
 
 ### Optional SQL Server fixture
 
-The default command does not install pymssql, accept the SQL Server license, or start SQL Server. Optional tests are deselected unless `--run-mssql` is passed.
+The default command does not install pymssql, accept the SQL Server license, or start SQL Server. Optional tests are deselected unless `--run-mssql` is passed. Real SQL Server tests are also marked `integration`, so `uv run python -m pytest -m "not integration"` never starts SQL Server.
 
 On native Linux x86-64 with Docker, after accepting the SQL Server Developer EULA:
 

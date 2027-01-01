@@ -17,6 +17,7 @@ from tests.integration.mssql_fixture import (
     ACCEPT_EULA_ENV,
     ACCEPT_EULA_VALUE,
     CONTAINER_PREFIX,
+    FAIL_STAGE_ENV,
     IMAGE,
     OWNER_LABEL,
     OWNERSHIP_RECORD_ENV,
@@ -25,7 +26,7 @@ from tests.integration.mssql_fixture import (
     mssql_container,
 )
 
-pytestmark = pytest.mark.mssql
+pytestmark = [pytest.mark.integration, pytest.mark.mssql]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SMOKE_NODE = (
@@ -51,7 +52,7 @@ def _docker(
         check=False,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=30 if timeout is None else timeout,
     )
 
 
@@ -79,42 +80,56 @@ def _container_state(name: str) -> str:
     )
 
 
-def _inspect_owner_token(name: str) -> str | None:
+def _inspect_identity(ref: str) -> tuple[str, str] | None:
     try:
-        result = _docker(["inspect", name], timeout=15)
+        result = _docker(["inspect", ref], timeout=15)
     except subprocess.TimeoutExpired as exc:
-        raise AssertionError(f"timed out inspecting container {name}") from exc
+        raise AssertionError(f"timed out inspecting container {ref}") from exc
     if result.returncode == 0:
         payload = json.loads(result.stdout)
-        labels = payload[0].get("Config", {}).get("Labels") or {}
+        record = payload[0]
+        container_id = record.get("Id")
+        labels = record.get("Config", {}).get("Labels") or {}
         token = labels.get(OWNER_LABEL)
-        return token if isinstance(token, str) else ""
+        if not isinstance(container_id, str) or not container_id:
+            raise AssertionError(f"docker inspect for {ref} returned no immutable id")
+        return container_id, token if isinstance(token, str) else ""
     detail = _combined_output(result)
     if _is_not_found(detail):
         return None
     raise AssertionError(
-        f"docker inspect for {name} failed without proving absence: {detail}"
+        f"docker inspect for {ref} failed without proving absence: {detail}"
     )
 
 
-def _remove_owned_container(name: str, token: str | None = None) -> None:
-    if token is not None:
-        current = _inspect_owner_token(name)
-        if current is None or current != token:
-            return
+def _remove_owned_container(
+    name: str, token: str | None = None, container_id: str | None = None
+) -> None:
+    if not token:
+        return
+    identity = _inspect_identity(container_id or name)
+    if identity is None:
+        return
+    current_id, current_token = identity
+    if current_token != token:
+        return
+    if container_id is not None and current_id != container_id:
+        return
     try:
-        result = _docker(["rm", "-f", "-v", name], timeout=30)
+        result = _docker(["rm", "-f", "-v", current_id], timeout=30)
     except subprocess.TimeoutExpired as exc:
-        raise AssertionError(f"timed out removing owned container {name}") from exc
+        raise AssertionError(
+            f"timed out removing owned container {current_id}"
+        ) from exc
     if result.returncode == 0:
         return
     detail = _combined_output(result)
     if _is_not_found(detail):
         return
-    raise AssertionError(f"failed to remove owned container {name}: {detail}")
+    raise AssertionError(f"failed to remove owned container {current_id}: {detail}")
 
 
-def _read_ownership(path: Path) -> tuple[str, str] | None:
+def _read_ownership(path: Path) -> tuple[str, str, str] | None:
     if not path.exists():
         return None
     try:
@@ -125,12 +140,14 @@ def _read_ownership(path: Path) -> tuple[str, str] | None:
         return None
     name = payload.get("name")
     token = payload.get("token")
+    container_id = payload.get("id", "")
     if (
         isinstance(name, str)
         and name.startswith(CONTAINER_PREFIX)
         and isinstance(token, str)
+        and isinstance(container_id, str)
     ):
-        return name, token
+        return name, token, container_id
     return None
 
 
@@ -141,8 +158,8 @@ def _read_ownership_name(path: Path) -> str | None:
     return owned[0]
 
 
-def _owned_records(paths: list[Path]) -> list[tuple[str, str]]:
-    records: list[tuple[str, str]] = []
+def _owned_records(paths: list[Path]) -> list[tuple[str, str, str]]:
+    records: list[tuple[str, str, str]] = []
     for path in paths:
         owned = _read_ownership(path)
         if owned is not None:
@@ -181,7 +198,7 @@ def _reap_child(proc: subprocess.Popen[str] | None) -> None:
 def _reap_and_cleanup(
     procs: list[subprocess.Popen[str] | None],
     ownership_paths: list[Path],
-    extra_names: list[str] | None = None,
+    extra_names: list[tuple[str, str, str]] | None = None,
 ) -> None:
     errors: list[str] = []
     for proc in procs:
@@ -190,21 +207,27 @@ def _reap_and_cleanup(
         except (OSError, subprocess.TimeoutExpired) as exc:
             errors.append(f"failed to reap child process: {exc}")
     seen: set[str] = set()
-    for name, token in _owned_records(ownership_paths):
-        if name in seen:
+    for name, token, container_id in _owned_records(ownership_paths):
+        marker = container_id or name
+        if marker in seen:
             continue
-        seen.add(name)
+        seen.add(marker)
         try:
-            _remove_owned_container(name, token)
+            _remove_owned_container(name, token, container_id or None)
         except AssertionError as exc:
             errors.append(str(exc))
     if extra_names:
-        for name in extra_names:
-            if name in seen:
+        for item in extra_names:
+            if isinstance(item, tuple):
+                name, token, container_id = item
+            else:
                 continue
-            seen.add(name)
+            marker = container_id or name
+            if marker in seen:
+                continue
+            seen.add(marker)
             try:
-                _remove_owned_container(name)
+                _remove_owned_container(name, token, container_id or None)
             except AssertionError as exc:
                 errors.append(str(exc))
     if errors:
@@ -423,8 +446,9 @@ def test_timeout_after_docker_start_before_record_cleans_owned_container(
         _reap_and_cleanup([proc], [ownership])
 
 
-def _start_decoy(name: str) -> None:
+def _start_decoy(name: str) -> tuple[str, str, str]:
     password = "Decoy-Password-1!"
+    token = uuid.uuid4().hex
     try:
         result = subprocess.run(
             [
@@ -433,6 +457,8 @@ def _start_decoy(name: str) -> None:
                 "--detach",
                 "--name",
                 name,
+                "--label",
+                f"{OWNER_LABEL}={token}",
                 "--env",
                 "ACCEPT_EULA=Y",
                 "--env",
@@ -452,8 +478,19 @@ def _start_decoy(name: str) -> None:
             timeout=120,
         )
     except subprocess.TimeoutExpired as exc:
+        identity = _inspect_identity(name)
+        if identity is not None and identity[1] == token:
+            _remove_owned_container(name, token, identity[0])
         raise AssertionError(f"timed out starting decoy container {name}") from exc
-    assert result.returncode == 0, result.stderr
+    if result.returncode != 0:
+        identity = _inspect_identity(name)
+        if identity is not None and identity[1] == token:
+            _remove_owned_container(name, token, identity[0])
+        raise AssertionError(f"failed to start decoy container {name}: {result.stderr}")
+    identity = _inspect_identity(name)
+    assert identity is not None
+    assert identity[1] == token
+    return name, token, identity[0]
 
 
 def test_same_name_decoy_survives_failed_launch_and_cleanup(
@@ -462,8 +499,9 @@ def test_same_name_decoy_survives_failed_launch_and_cleanup(
     fixed = uuid.uuid4().hex
     decoy = f"{CONTAINER_PREFIX}{fixed}"
     ownership = tmp_path / "owner-decoy.json"
+    decoy_record: tuple[str, str, str] | None = None
     try:
-        _start_decoy(decoy)
+        decoy_record = _start_decoy(decoy)
         monkeypatch.setattr(
             mssql_fixture.uuid,
             "uuid4",
@@ -483,7 +521,8 @@ def test_same_name_decoy_survives_failed_launch_and_cleanup(
         _reap_and_cleanup([], [ownership])
         assert _container_state(decoy) == "present"
     finally:
-        _remove_owned_container(decoy)
+        if decoy_record is not None:
+            _remove_owned_container(*decoy_record)
 
 
 def test_failed_probe_cleans_owned_container_and_leaves_decoy(
@@ -492,8 +531,9 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
     decoy = f"{CONTAINER_PREFIX}decoy-{uuid.uuid4().hex}"
     ownership = tmp_path / "owner-probe.txt"
     record = tmp_path / "probe.json"
+    decoy_record: tuple[str, str, str] | None = None
     try:
-        _start_decoy(decoy)
+        decoy_record = _start_decoy(decoy)
         result = _run_pytest(
             PROBE_NODE,
             extra_env={
@@ -522,7 +562,8 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
         ]
         assert leftover_files == []
     finally:
-        _reap_and_cleanup([], [ownership], extra_names=[decoy])
+        extra = [decoy_record] if decoy_record is not None else None
+        _reap_and_cleanup([], [ownership], extra_names=extra)
 
 
 def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
@@ -569,3 +610,106 @@ def test_probe_mssql_then_fail(mssql_handle) -> None:
         encoding="utf-8",
     )
     pytest.fail("intentional probe failure")
+
+
+def test_same_name_replacement_survives_owned_cleanup(tmp_path: Path) -> None:
+    name = f"{CONTAINER_PREFIX}replace-{uuid.uuid4().hex}"
+    original = _start_decoy(name)
+    replacement: tuple[str, str, str] | None = None
+    try:
+        _remove_owned_container(*original)
+        assert _container_state(name) == "absent"
+        replacement = _start_decoy(name)
+        assert replacement[2] != original[2]
+        _remove_owned_container(*original)
+        assert _container_state(name) == "present"
+        current = _inspect_identity(name)
+        assert current is not None
+        assert current[0] == replacement[2]
+        assert current[1] == replacement[1]
+    finally:
+        if replacement is not None:
+            _remove_owned_container(*replacement)
+        _remove_owned_container(*original)
+
+
+def test_failed_decoy_start_does_not_remove_unowned_same_name_container() -> None:
+    name = f"{CONTAINER_PREFIX}unowned-{uuid.uuid4().hex}"
+    password = "Unowned-Password-1!"
+    started = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--detach",
+            "--name",
+            name,
+            "--env",
+            "ACCEPT_EULA=Y",
+            "--env",
+            "MSSQL_SA_PASSWORD",
+            "--publish",
+            "127.0.0.1::1433",
+            IMAGE,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "ACCEPT_EULA": "Y",
+            "MSSQL_SA_PASSWORD": password,
+        },
+    )
+    assert started.returncode == 0, started.stderr
+    identity = _inspect_identity(name)
+    assert identity is not None
+    try:
+        with pytest.raises(AssertionError, match="failed to start decoy"):
+            _start_decoy(name)
+        assert _container_state(name) == "present"
+        current = _inspect_identity(name)
+        assert current is not None
+        assert current[0] == identity[0]
+        assert current[1] == ""
+    finally:
+        subprocess.run(
+            ["docker", "rm", "-f", "-v", identity[0]],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["start", "inspect", "admin_connect", "create_login"],
+)
+def test_injected_failure_output_omits_credentials(
+    tmp_path: Path, stage: str
+) -> None:
+    ownership = tmp_path / f"owner-{stage}.txt"
+    result = _run_pytest(
+        "tests/integration/test_mssql_isolation.py::test_probe_mssql_then_fail",
+        extra_env={
+            PROBE_ENV: "fail",
+            PROBE_RECORD_ENV: str(tmp_path / f"probe-{stage}.json"),
+            TEST_PASSWORD_ENV: PASSWORD_SENTINEL,
+            OWNERSHIP_RECORD_ENV: str(ownership),
+            FAIL_STAGE_ENV: stage,
+        },
+        extra_args=["-l"],
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert PASSWORD_SENTINEL not in output
+    owned = _read_ownership(ownership)
+    if owned is not None:
+        assert _container_state(owned[0]) == "absent", output
+    leftover_files = [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and PASSWORD_SENTINEL in path.read_text(encoding="utf-8")
+    ]
+    assert leftover_files == []
