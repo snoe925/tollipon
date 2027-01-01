@@ -98,6 +98,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - Verified PR #17 merged exactly the approved head as `01728ed324d11e91f9436203d5fca96098760246`; combined main CI pending [run 53169738921](https://github.com/snoe925/tollipon/actions/runs/53169738921).
 - Tightened [checkpoint contract](source-checkpoints.md) and T010/T011 acceptance: durable active target binding even for empty ranges; atomic scope/job transition before any new payload; no resurrection of old hashes; explicit independent binary encoding and stable read-only snapshot ownership. These are planning changes only.
 
+### 2027-01-01 — Full-scan milestone accepted
+
+- Verified [main CI run 53169738921](https://github.com/snoe925/tollipon/actions/runs/53169738921) succeeded on `01728ed324d11e91f9436203d5fca96098760246`. T009 closed; first milestone accepted, including exact-command fresh-clone and missing-Docker behavior.
+- Dispatched [T010 (#18)](https://github.com/snoe925/tollipon/issues/18), [T011 (#19)](https://github.com/snoe925/tollipon/issues/19), and [T017 (#20)](https://github.com/snoe925/tollipon/issues/20) in parallel after dependency, issue and branch checks. T012 waits on T010/T011; T004 waits on T017. Grok implements and merges after independent exact-head review.
+
 **Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
