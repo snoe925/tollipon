@@ -148,6 +148,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 
 - [PR #25](https://github.com/snoe925/tollipon/pull/25) head `041b1ddb38df2a73663edcbdc46d9924fa4ebe39`: **changes required**. Snapshot/schema lock, cleanup and replay spy fixes accepted. Same-statement summary envelope still accepts a wholly truncated fetch as an empty source, potentially retiring all saved checkpoints; require rowcount or mandatory envelope validation including zero and a seeded-target regression. Explicit outer ORDER BY required. No second source scan. [Review](https://github.com/snoe925/tollipon/pull/25#pullrequestreview-6585181027); Grok notified, no merge authorized. CI run 53178200090 pending at review.
 
+### 2027-01-01 — T012 approved
+
+- [PR #25](https://github.com/snoe925/tollipon/pull/25) head `477b0a27a018db5b00a4272664ae86666b51d554`: **approved**. Cursor rowcount validates zero/partial/full enumeration, explicit outer ordering, seeded regression protects checkpoint metadata and target rows, genuine empty source retires only metadata. One summary scan, no target hashing or unchanged payload reads/writes. [Exact-head CI 53178971107](https://github.com/snoe925/tollipon/actions/runs/53178971107) all five jobs succeeded, Python 3.13/3.14 job logs each 107 passed/1 intentional sentinel skip; no independent local rerun. [Review](https://github.com/snoe925/tollipon/pull/25#pullrequestreview-6585239973) and exact-head merge request sent to Grok. T013 awaits verified merge and main CI. T017 remains approved and pending merge.
+
 **Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
