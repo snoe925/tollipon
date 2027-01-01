@@ -379,6 +379,69 @@ def test_range_membership_and_indexed_bounds(
     assert "id <= " in RANGE_PAYLOAD_SQL
 
 
+def test_near_extreme_bucket_boundaries_match_summary_and_payload(
+    pg_source: psycopg.Connection,
+) -> None:
+    rows: tuple[UserRow, ...] = (
+        (
+            9223372036854770000 - 1,
+            "pos-below@example.test",
+            "below-positive-boundary",
+            True,
+        ),
+        (
+            9223372036854770000,
+            "pos-boundary@example.test",
+            "positive-boundary",
+            False,
+        ),
+        (
+            -9223372036854770000 - 1,
+            "neg-below@example.test",
+            "below-negative-boundary",
+            True,
+        ),
+        (
+            -9223372036854770000,
+            "neg-boundary@example.test",
+            None,
+            False,
+        ),
+    )
+    expected_membership = {
+        9223372036854769999: 922337203685476,
+        9223372036854770000: 922337203685477,
+        -9223372036854770001: -922337203685478,
+        -9223372036854770000: -922337203685477,
+    }
+    _create_empty_source(pg_source)
+    _insert_rows(pg_source, rows)
+    with PostgresUserRangeReader(pg_source) as reader:
+        summaries = reader.summaries()
+        fetched = {
+            summary.range_id: reader.fetch_range(summary.range_id)
+            for summary in summaries
+        }
+    assert summaries == _expected_summaries(rows)
+    assert [summary.range_id for summary in summaries] == [
+        -922337203685478,
+        -922337203685477,
+        922337203685476,
+        922337203685477,
+    ]
+    assert [summary.source_count for summary in summaries] == [1, 1, 1, 1]
+    seen_ids: set[int] = set()
+    for range_id, payload in fetched.items():
+        assert len(payload) == 1
+        user_id = payload[0][0]
+        seen_ids.add(user_id)
+        assert expected_membership[user_id] == range_id
+        matching = next(item for item in summaries if item.range_id == range_id)
+        assert matching.source_sha256 == digest_range(payload)
+        assert matching.source_count == len(payload)
+    assert seen_ids == set(expected_membership)
+
+
 def test_sparse_key_does_not_enumerate_gap_ranges(
     pg_source: psycopg.Connection,
 ) -> None:
@@ -598,6 +661,51 @@ def test_queries_require_open_snapshot(pg_source: psycopg.Connection) -> None:
         reader.fetch_range(0)
 
 
+def _show_standard_conforming_strings(conn: psycopg.Connection) -> str:
+    with conn.cursor() as cur:
+        cur.execute("SHOW standard_conforming_strings")
+        row = cur.fetchone()
+    conn.rollback()
+    assert row is not None
+    return str(row[0])
+
+
+def _set_standard_conforming_strings(
+    conn: psycopg.Connection, value: str
+) -> None:
+    if value not in {"on", "off"}:
+        raise AssertionError(f"unexpected standard_conforming_strings {value}")
+    with conn.cursor() as cur:
+        cur.execute(f"SET standard_conforming_strings = {value}")
+    conn.commit()
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_summaries_ignore_standard_conforming_strings(
+    pg_source: psycopg.Connection,
+    setting: str,
+) -> None:
+    seed(pg_source)
+    previous = _show_standard_conforming_strings(pg_source)
+    expected = _expected_summaries(tuple(sorted(SEED, key=lambda row: row[0])))
+    try:
+        _set_standard_conforming_strings(pg_source, setting)
+        assert _show_standard_conforming_strings(pg_source) == setting
+        with PostgresUserRangeReader(pg_source) as reader:
+            summaries = reader.summaries()
+            payload = reader.fetch_range(0)
+        assert summaries == expected
+        assert payload == (
+            (0, "sam@example.test", "", True),
+            (42, "ada@example.test", "Ada O'Neil", True),
+        )
+        assert _show_standard_conforming_strings(pg_source) == setting
+        assert pg_source.info.transaction_status == TransactionStatus.IDLE
+    finally:
+        _set_standard_conforming_strings(pg_source, previous)
+        assert _show_standard_conforming_strings(pg_source) == previous
+
+
 def test_module_documents_encoding_scope_sql_and_memory() -> None:
     text = Path(ranges_mod.__file__).read_text(encoding="utf-8")
     assert "pg-user-v1" in text
@@ -605,4 +713,10 @@ def test_module_documents_encoding_scope_sql_and_memory() -> None:
     assert "MaxAllocSize" in text
     assert "sha256" in text
     assert "REPEATABLE READ READ ONLY" in text
+    assert "exclusively" in text
+    assert "standard_conforming_strings" in text
+    assert "decode(" in SUMMARY_SQL
+    assert "string_agg(" in SUMMARY_SQL
+    assert "encode(" not in SUMMARY_SQL
+    assert "numeric" not in SUMMARY_SQL
     assert encode_range(((0, "sam@example.test", "", True),)).hex() == _SAM_ROW_HEX

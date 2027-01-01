@@ -5,6 +5,11 @@ repeatable-read snapshot, returns ordered range summaries computed inside
 PostgreSQL, and fetches payload rows for a selected range from that same
 snapshot. It does not store checkpoints or orchestrate incremental apply.
 
+While that snapshot is open, the caller must use the source connection
+exclusively through this reader. Do not ``COMMIT``, ``ROLLBACK``,
+``BEGIN``, or run unrelated statements on it; those would end or replace
+the owned transaction.
+
 Byte format (encoding version ``pg-user-v1``)
 --------------------------------------------
 
@@ -46,6 +51,13 @@ A persisted scope version (owned by later checkpoint work) must identify:
 * range scheme ``signed-bigint-floor-div-10000``
   (``range_id = floor(id / 10000)``)
 
+Range IDs use exact integer quotient and remainder, not
+``floor(id::numeric / 10000)``. PostgreSQL numeric division chooses a
+scale and can round a large key onto the next bucket before ``floor``.
+Negative keys use truncating BIGINT division and subtract one when the
+remainder is nonzero. The SQL never takes ``abs`` or negates a key, so
+``BIGINT_MIN`` stays representable.
+
 Range bounds are derived as inclusive
 ``[range_id * 10000, range_id * 10000 + 9999]`` in a wider integer type
 and clipped to signed BIGINT before they are bound as query parameters.
@@ -60,14 +72,16 @@ Memory limits
 -------------
 
 The first implementation concatenates every framed row in a populated
-range, then hashes that buffer. PostgreSQL has no built-in ``bytea``
-aggregate, so each row is hex-encoded, aggregated with ``string_agg``,
-decoded, and passed to ``sha256``. Peak memory per range is therefore
-on the order of the framed payload plus a second hex copy. PostgreSQL
-rejects allocations above 1 GiB (``MaxAllocSize``) and ``string_agg``
-fails rather than truncating. A resource error fails the summary query;
-the reader never returns a partial digest or a fabricated empty set.
-Row counts are not capped. Optimize after measurement.
+range with ordered ``string_agg(bytea, bytea)``, then hashes that
+buffer with ``sha256``. Peak memory per range is on the order of the
+concatenated framed payload. PostgreSQL rejects allocations above
+1 GiB (``MaxAllocSize``) and ``string_agg`` fails rather than
+truncating. A resource error fails the summary query; the reader never
+returns a partial digest or a fabricated empty set. Row counts are not
+capped. Optimize after measurement.
+
+Tag bytes are produced with ``decode(..., 'hex')`` so the encoding does
+not depend on ``standard_conforming_strings``.
 """
 
 from __future__ import annotations
@@ -97,40 +111,47 @@ _BEGIN_SNAPSHOT_SQL = (
 _ROLLBACK_SQL = "ROLLBACK"
 
 # Framed pg-user-v1 bytes, grouped by populated range, hashed in PostgreSQL.
+# Range IDs use BIGINT quotient/remainder. Tag bytes use decode(), not
+# backslash string literals, so session string settings cannot change them.
 SUMMARY_SQL = """
 SELECT
     framed.range_id,
     sha256(
-        decode(
-            string_agg(encode(framed.row_bytes, 'hex'), '' ORDER BY framed.id),
-            'hex'
+        string_agg(
+            framed.row_bytes,
+            decode('', 'hex')
+            ORDER BY framed.id
         )
     ) AS source_sha256,
     count(*)::bigint AS source_count
 FROM (
     SELECT
         u.id,
-        floor(u.id::numeric / 10000)::bigint AS range_id,
+        CASE
+            WHEN u.id >= 0 THEN u.id / 10000
+            WHEN u.id % 10000 = 0 THEN u.id / 10000
+            ELSE u.id / 10000 - 1
+        END AS range_id,
         (
-            '\\x01'::bytea
+            decode('01', 'hex')
             || int8send(u.id)
             || CASE
-                WHEN u.email IS NULL THEN '\\x00'::bytea
-                ELSE '\\x01'::bytea
+                WHEN u.email IS NULL THEN decode('00', 'hex')
+                ELSE decode('01', 'hex')
                     || int4send(octet_length(convert_to(u.email, 'UTF8')))
                     || convert_to(u.email, 'UTF8')
                END
             || CASE
-                WHEN u.display_name IS NULL THEN '\\x00'::bytea
-                ELSE '\\x01'::bytea
+                WHEN u.display_name IS NULL THEN decode('00', 'hex')
+                ELSE decode('01', 'hex')
                     || int4send(
                         octet_length(convert_to(u.display_name, 'UTF8'))
                     )
                     || convert_to(u.display_name, 'UTF8')
                END
             || CASE
-                WHEN u.active THEN '\\x01'::bytea
-                ELSE '\\x00'::bytea
+                WHEN u.active THEN decode('01', 'hex')
+                ELSE decode('00', 'hex')
                END
         ) AS row_bytes
     FROM public."user" AS u
@@ -194,6 +215,10 @@ class PostgresUserRangeReader:
     ``BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY``
     before any summary or payload query. Exit rolls that snapshot back
     and restores autocommit, isolation level and read-only settings.
+
+    While the snapshot is open, use this connection only through the
+    reader. Caller ``COMMIT``, ``ROLLBACK`` or ``BEGIN`` would end the
+    owned transaction and break the shared summary/payload view.
     """
 
     def __init__(self, source: psycopg.Connection) -> None:
