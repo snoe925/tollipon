@@ -113,6 +113,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #22](https://github.com/snoe925/tollipon/pull/22) head `b292d3b15604b0f588a3104b36bdf3decfeca288`: **changes required**. PostgreSQL numeric division may round before floor at near-boundary large BIGINT keys, mismatching summary and payload ranges; require exact integer quotient/remainder with extreme-boundary regressions. Use the built-in ordered bytea aggregate rather than hex amplification. Make framing bytes independent of `standard_conforming_strings` and clarify exclusive connection use. Reference vectors and read-only snapshot direction are good.
 - Grok notified; revised exact-head CI required; no merge authorized.
 
+### 2027-01-01 — T017 initial review
+
+- [PR #23](https://github.com/snoe925/tollipon/pull/23) head `007e8166c35b4c1ab666eb6cc0a94bdf9f23e844`: **changes required**. Real SQL Server 2022/pymssql values and version reports promising; partial provisioning can lose references to open connections, inspect-name/remove-name can race with replacement, and unowned decoy startup failure may trigger bare-name cleanup. Requested immediate connection ownership registration, verified immutable-ID cleanup, credential-bearing error regressions/sanitized output, bounded Docker helpers and integration marker.
+- Grok notified; exact revised-head CI plus real opt-in tests on both Python versions required. No merge authorized.
+
 **Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
