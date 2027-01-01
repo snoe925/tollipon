@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 
 import psycopg
 import pytest
 
-from tests.integration.conftest import CONTAINER_PREFIX
+from tests.integration.conftest import CONTAINER_PREFIX, PostgresHandle
 
 pytestmark = pytest.mark.integration
+
+SMOKE_RECORD_ENV = "TOLLIPON_PG_SMOKE_RECORD"
 
 
 def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -54,6 +58,16 @@ def _container_volume_names(name: str) -> list[str]:
     ]
 
 
+def _published_host_port(name: str) -> int:
+    result = _docker(["port", name, "5432"])
+    assert result.returncode == 0, result.stderr
+    for line in result.stdout.splitlines():
+        mapping = line.strip()
+        if mapping.startswith("127.0.0.1:"):
+            return int(mapping.rsplit(":", 1)[1])
+    raise AssertionError(f"container {name} did not publish 127.0.0.1:5432")
+
+
 @pytest.fixture
 def cleanup_record() -> Iterator[dict[str, object]]:
     """Record fixture resources and assert they are gone after pg_source teardown.
@@ -84,6 +98,7 @@ def cleanup_record() -> Iterator[dict[str, object]]:
 
 def test_pg_source_select_1_and_cleanup(
     cleanup_record: dict[str, object],
+    pg_handle: PostgresHandle,
     pg_source: psycopg.Connection,
 ) -> None:
     with pg_source.cursor() as cur:
@@ -102,8 +117,19 @@ def test_pg_source_select_1_and_cleanup(
         table_row = cur.fetchone()
     assert table_row is None
 
-    live = _fixture_containers()
-    assert len(live) == 1, live
-    container_name = live[0]
+    container_name = pg_handle.name
+    assert container_name.startswith(CONTAINER_PREFIX)
+    inspect = _docker(["inspect", container_name])
+    assert inspect.returncode == 0, inspect.stderr
+    assert _published_host_port(container_name) == pg_handle.port
+    assert pg_source.info.port == pg_handle.port
+
     cleanup_record["container"] = container_name
     cleanup_record["volumes"] = _container_volume_names(container_name)
+
+    record_path = os.environ.get(SMOKE_RECORD_ENV)
+    if record_path:
+        Path(record_path).write_text(
+            json.dumps({"name": container_name, "port": pg_handle.port}),
+            encoding="utf-8",
+        )
