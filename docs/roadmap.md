@@ -2,6 +2,8 @@
 
 ## 1. Full-scan reference
 
+**Accepted 2027-01-01:** [T009 PR #17](https://github.com/snoe925/tollipon/pull/17) merged and [main CI](https://github.com/snoe925/tollipon/actions/runs/53169738921) passed all five jobs on the first reproducible real-database milestone.
+
 The first milestone is complete when `uv run python -m pytest` in a fresh clone exercises a real PostgreSQL to DuckDB sync and the recovery and isolation checks pass. Start with the [worked example](user-sync.md). The [implementation contract](architecture.md) fixes interfaces so tasks can proceed independently.
 
 | Task | Deliverable | Requires |
