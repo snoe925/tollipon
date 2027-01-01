@@ -9,6 +9,7 @@ reimplement storage or encoding.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -87,8 +88,8 @@ ON CONFLICT (id) DO UPDATE SET
 """.strip()
 
 _TARGET_TABLE = '"user"'
-_SOURCE_COUNT_SQL = 'SELECT count(*)::bigint FROM public."user"'
 _SOURCE_DATABASE_SQL = "SELECT current_database()"
+_SOURCE_LOCK_SQL = 'LOCK TABLE public."user" IN ACCESS SHARE MODE'
 _SOURCE_COLUMNS_SQL = """
 SELECT a.attname,
        pg_catalog.format_type(a.atttypid, a.atttypmod),
@@ -241,31 +242,32 @@ def sync_user_ranges(
     destination = _canonical_destination_path(target)
 
     with _hold_destination_writer(destination):
-        database = _validate_source_schema(source)
-        scope_version = derive_scope_version(
-            source_id=identity_source, database=database
-        )
-        conn = _open_destination(destination)
+        conn: duckdb.DuckDBPyConnection | None = None
         reader: PostgresUserRangeReader | None = None
         try:
+            # Take the DuckDB file lock before the source snapshot. Opening a
+            # missing file creates an empty database; table/progress mutation
+            # still waits until the source schema is accepted.
+            conn = _open_destination(destination)
+            reader = PostgresUserRangeReader(source)
+            reader.open()
+            database = _validate_source_schema_in_snapshot(source)
+            scope_version = derive_scope_version(
+                source_id=identity_source, database=database
+            )
             _prepare_destination(
                 conn,
                 job_id=identity_job,
                 scope_version=scope_version,
             )
-            reader = PostgresUserRangeReader(source)
-            reader.open()
             return _apply_ranges(
                 conn,
                 reader,
-                source,
                 job_id=identity_job,
                 scope_version=scope_version,
             )
         finally:
-            if reader is not None:
-                reader.close()
-            conn.close()
+            _cleanup_run(reader, conn)
 
 
 def derive_scope_version(*, source_id: str, database: str) -> str:
@@ -439,32 +441,65 @@ def _open_destination(path: Path) -> duckdb.DuckDBPyConnection:
         raise
 
 
-def _source_query(
+def _cleanup_run(
+    reader: PostgresUserRangeReader | None,
+    conn: duckdb.DuckDBPyConnection | None,
+) -> None:
+    """Close source snapshot and destination, preserving every error."""
+    primary = sys.exception()
+    cleanup_errors: list[Exception] = []
+    if reader is not None:
+        try:
+            reader.close()
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(exc)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(exc)
+    if not cleanup_errors:
+        return
+    errors: list[BaseException] = []
+    if primary is not None:
+        errors.append(primary)
+    errors.extend(cleanup_errors)
+    if len(errors) == 1:
+        raise errors[0]
+    raise BaseExceptionGroup(
+        "incremental sync failed and cleanup also failed",
+        errors,
+    )
+
+
+def _snapshot_query(
     source: psycopg.Connection, sql: str
 ) -> list[tuple[object, ...]]:
-    _require_idle_source(source, action="sync_user_ranges")
-    try:
-        with source.cursor() as cur:
-            cur.execute(sql)
-            rows = cur.fetchall()
-        return [tuple(row) for row in rows]
-    finally:
-        if source.info.transaction_status != TransactionStatus.IDLE:
-            source.rollback()
+    if source.info.transaction_status != TransactionStatus.INTRANS:
+        raise UnsupportedSchemaError(
+            "source schema validation requires the open range snapshot"
+        )
+    with source.cursor() as cur:
+        cur.execute(sql)
+        if cur.description is None:
+            return []
+        rows = cur.fetchall()
+    return [tuple(row) for row in rows]
 
 
-def _validate_source_schema(source: psycopg.Connection) -> str:
-    database_rows = _source_query(source, _SOURCE_DATABASE_SQL)
-    if len(database_rows) != 1 or type(database_rows[0][0]) is not str:
-        raise UnsupportedSchemaError("source database identity is unavailable")
-    database = database_rows[0][0]
+def _validate_source_schema_in_snapshot(source: psycopg.Connection) -> str:
+    """Validate relation, types, nullability and PK inside the owned snapshot."""
     try:
-        columns = _source_query(source, _SOURCE_COLUMNS_SQL)
-        primary_key = _source_query(source, _SOURCE_PK_SQL)
+        _snapshot_query(source, _SOURCE_LOCK_SQL)
+        database_rows = _snapshot_query(source, _SOURCE_DATABASE_SQL)
+        columns = _snapshot_query(source, _SOURCE_COLUMNS_SQL)
+        primary_key = _snapshot_query(source, _SOURCE_PK_SQL)
     except psycopg.Error as exc:
         raise UnsupportedSchemaError(
             'source table public."user" is missing or unreadable'
         ) from exc
+    if len(database_rows) != 1 or type(database_rows[0][0]) is not str:
+        raise UnsupportedSchemaError("source database identity is unavailable")
     actual_columns = tuple(
         (str(name), str(data_type), bool(not_null))
         for name, data_type, not_null in columns
@@ -479,8 +514,7 @@ def _validate_source_schema(source: psycopg.Connection) -> str:
         raise UnsupportedSchemaError(
             f'source table public."user" primary key must be id, got {pk_names!r}'
         )
-    _require_idle_source(source, action="sync_user_ranges")
-    return database
+    return database_rows[0][0]
 
 
 def _validate_target_schema(conn: duckdb.DuckDBPyConnection) -> None:
@@ -576,12 +610,11 @@ def _prepare_destination(
 def _apply_ranges(
     conn: duckdb.DuckDBPyConnection,
     reader: PostgresUserRangeReader,
-    source: psycopg.Connection,
     *,
     job_id: str,
     scope_version: str,
 ) -> RangeSyncResult:
-    summaries = _complete_summaries(reader, source)
+    summaries = _complete_summaries(reader)
     canonical = resolve_target_table(conn, _TARGET_TABLE)
     try:
         checkpoints = load_checkpoints(conn, canonical)
@@ -630,11 +663,14 @@ def _apply_ranges(
 
 def _complete_summaries(
     reader: PostgresUserRangeReader,
-    source: psycopg.Connection,
 ) -> tuple[RangeSummary, ...]:
-    summaries = reader.summaries()
+    try:
+        summaries = reader.summaries()
+    except RuntimeError as exc:
+        if "incomplete" in str(exc) or "envelope" in str(exc):
+            raise IncompleteSummaryError(str(exc)) from exc
+        raise
     seen: set[int] = set()
-    total = 0
     previous: int | None = None
     for summary in summaries:
         if type(summary.range_id) is not int:
@@ -660,27 +696,7 @@ def _complete_summaries(
             )
         seen.add(summary.range_id)
         previous = summary.range_id
-        total += summary.source_count
-    source_count = _snapshot_source_count(source)
-    if total != source_count:
-        raise IncompleteSummaryError(
-            "source summaries are incomplete: "
-            f"range counts sum to {total}, snapshot has {source_count} rows"
-        )
     return summaries
-
-
-def _snapshot_source_count(source: psycopg.Connection) -> int:
-    if source.info.transaction_status != TransactionStatus.INTRANS:
-        raise IncompleteSummaryError(
-            "source snapshot row count requires the open range snapshot"
-        )
-    with source.cursor() as cur:
-        cur.execute(_SOURCE_COUNT_SQL)
-        row = cur.fetchone()
-    if row is None or type(row[0]) is not int:
-        raise IncompleteSummaryError("source snapshot row count is unavailable")
-    return row[0]
 
 
 def _checkpoint_matches(
