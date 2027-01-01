@@ -1,8 +1,10 @@
 """SQL Server to PostgreSQL full-scan replication for the user table.
 
 ``sync_sqlserver_users`` opens fresh source and target connections from
-caller-supplied factories. It does not borrow caller transactions, hash
-rows, or provide a generic adapter layer.
+caller-supplied factories. Factories must return fresh connections that
+use SELECT-only SQL Server credentials. The function establishes
+autocommit and READ COMMITTED on the owned source; it does not borrow
+caller transactions, hash rows, or provide a generic adapter layer.
 """
 
 from __future__ import annotations
@@ -18,6 +20,11 @@ from tollipon.users import SyncResult, UserRow
 SourceFactory = Callable[[], Any]
 TargetFactory = Callable[[], psycopg.Connection]
 
+# Fixed mapping lock for public."user". Not a generic lock service.
+_TARGET_LOCK_KEY1 = 84001
+_TARGET_LOCK_KEY2 = 1
+_TARGET_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(%s, %s)"
+
 _CREATE_TARGET_SQL = """
 CREATE TABLE public."user" (
     id BIGINT PRIMARY KEY,
@@ -27,9 +34,16 @@ CREATE TABLE public."user" (
 )
 """.strip()
 
-_SELECT_SOURCE_SQL = (
-    "SELECT id, email, display_name, active FROM dbo.[user] ORDER BY id"
-)
+_SELECT_SOURCE_SQL = """
+SELECT id,
+       email,
+       display_name,
+       active,
+       CONVERT(varbinary(max), email),
+       CONVERT(varbinary(max), display_name)
+FROM dbo.[user]
+ORDER BY id
+""".strip()
 _SELECT_TARGET_SQL = (
     'SELECT id, email, display_name, active FROM public."user" ORDER BY id'
 )
@@ -41,6 +55,14 @@ _UPDATE_SQL = (
     'UPDATE public."user" SET email = %s, display_name = %s, active = %s '
     "WHERE id = %s"
 )
+_SOURCE_MODE_SQL = """
+SELECT @@TRANCOUNT,
+       isolation.transaction_isolation_level
+FROM sys.dm_exec_sessions AS isolation
+WHERE isolation.session_id = @@SPID
+""".strip()
+_SET_READ_COMMITTED_SQL = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+_READ_COMMITTED = 2
 _TARGET_EXISTS_SQL = """
 SELECT 1
 FROM pg_catalog.pg_class AS c
@@ -112,6 +134,14 @@ class IncompatibleSchema(RuntimeError):
     """Raised when the source or target user table does not match the mapping."""
 
 
+class TargetWriterBusy(RuntimeError):
+    """Raised when another sync already holds the public."user" writer lock."""
+
+
+class UnsupportedSourceValue(ValueError):
+    """Raised when a SQL Server value cannot be preserved exactly."""
+
+
 def sync_sqlserver_users(
     source_factory: SourceFactory,
     target_factory: TargetFactory,
@@ -120,27 +150,75 @@ def sync_sqlserver_users(
 
     Each call opens a dedicated source connection and a dedicated target
     connection from the factories, then closes only those connections.
-    The source is read completely before any destination mutation. One
-    PostgreSQL transaction covers schema creation, inserts and updates.
-    Destination-only rows are preserved. Errors roll back destination
+    Factories must supply fresh connections; the source login must be
+    SELECT-only. The owned source is switched to autocommit and READ
+    COMMITTED before metadata or payload reads. This baseline does not
+    claim a multi-query snapshot.
+
+    The target transaction takes a fixed advisory lock before the source
+    read so only one writer applies ``public."user"``. Schema creation,
+    inserts and updates share that transaction. Destination-only rows are
+    preserved. A busy writer is rejected. Errors roll back destination
     work and propagate.
     """
-    source_rows = _read_owned_source(source_factory)
     target = target_factory()
     try:
         _require_idle_target(target)
+        _acquire_target_lock(target)
+        source_rows = _read_owned_source(source_factory)
         return _apply_target(target, source_rows)
+    except Exception:
+        target.rollback()
+        raise
     finally:
         target.close()
+
+
+def _acquire_target_lock(target: psycopg.Connection) -> None:
+    with target.cursor() as cur:
+        cur.execute(_TARGET_LOCK_SQL, (_TARGET_LOCK_KEY1, _TARGET_LOCK_KEY2))
+        row = cur.fetchone()
+    if row is None or row[0] is not True:
+        raise TargetWriterBusy(
+            'another writer already holds the public."user" lock'
+        )
 
 
 def _read_owned_source(source_factory: SourceFactory) -> tuple[UserRow, ...]:
     source = source_factory()
     try:
+        _prepare_owned_source(source)
         _validate_source_schema(source)
         return _read_source_rows(source)
     finally:
         source.close()
+
+
+def _prepare_owned_source(source: Any) -> None:
+    autocommit = getattr(source, "autocommit", None)
+    if not callable(autocommit):
+        raise TypeError(
+            "sync_sqlserver_users requires a pymssql source connection "
+            "that can enable autocommit"
+        )
+    autocommit(True)
+    with source.cursor() as cur:
+        cur.execute(_SET_READ_COMMITTED_SQL)
+        cur.execute(_SOURCE_MODE_SQL)
+        row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("SQL Server did not report session isolation")
+    trancount, isolation = row
+    if int(trancount) != 0:
+        raise RuntimeError(
+            "SQL Server source session is not in autocommit committed-read "
+            f"mode; @@TRANCOUNT is {trancount!r}"
+        )
+    if int(isolation) != _READ_COMMITTED:
+        raise RuntimeError(
+            "SQL Server source session is not READ COMMITTED; "
+            f"isolation level is {isolation!r}"
+        )
 
 
 def _require_idle_target(target: psycopg.Connection) -> None:
@@ -160,17 +238,13 @@ def _require_idle_target(target: psycopg.Connection) -> None:
 def _apply_target(
     target: psycopg.Connection, source_rows: tuple[UserRow, ...]
 ) -> SyncResult:
-    try:
-        _ensure_target_schema(target)
-        dest_rows = _read_target_rows(target)
-        inserts, updates, unchanged, destination_only = _diff(
-            source_rows, dest_rows
-        )
-        _write_sqlserver_user_rows(target, inserts, updates)
-        target.commit()
-    except Exception:
-        target.rollback()
-        raise
+    _ensure_target_schema(target)
+    dest_rows = _read_target_rows(target)
+    inserts, updates, unchanged, destination_only = _diff(
+        source_rows, dest_rows
+    )
+    _write_sqlserver_user_rows(target, inserts, updates)
+    target.commit()
     return SyncResult(
         inserted=len(inserts),
         updated=len(updates),
@@ -242,13 +316,15 @@ def _read_target_rows(target: psycopg.Connection) -> tuple[UserRow, ...]:
 
 
 def _as_sqlserver_user_row(row: tuple[object, ...]) -> UserRow:
-    if len(row) != 4:
-        raise RuntimeError("SQL Server user query must return four columns")
-    user_id, email, display_name, active = row
+    if len(row) != 6:
+        raise RuntimeError(
+            "SQL Server user query must return values and UTF-16 bytes"
+        )
+    user_id, email, display_name, active, email_bytes, name_bytes = row
     return (
         _as_bigint(user_id),
-        _as_required_text(email, "email"),
-        _as_optional_text(display_name, "display_name"),
+        _as_required_nvarchar(email, email_bytes, "email"),
+        _as_optional_nvarchar(display_name, name_bytes, "display_name"),
         _as_bit(active),
     )
 
@@ -277,20 +353,47 @@ def _as_bigint(value: object) -> int:
     return value
 
 
-def _as_required_text(value: object, field: str) -> str:
+def _as_required_nvarchar(
+    value: object, raw: object, field: str
+) -> str:
+    text = _decode_nvarchar(raw, field)
     if type(value) is not str:
         raise TypeError(f"{field} must be str, got {type(value).__name__}")
-    return value
-
-
-def _as_optional_text(value: object, field: str) -> str | None:
-    if value is None:
-        return None
-    if type(value) is not str:
-        raise TypeError(
-            f"{field} must be str or None, got {type(value).__name__}"
+    if value != text:
+        raise UnsupportedSourceValue(
+            f"{field} driver text does not match source UTF-16 bytes"
         )
-    return value
+    return text
+
+
+def _as_optional_nvarchar(
+    value: object, raw: object, field: str
+) -> str | None:
+    if value is None and raw is None:
+        return None
+    if value is None or raw is None:
+        raise UnsupportedSourceValue(
+            f"{field} NULL does not match source UTF-16 bytes"
+        )
+    return _as_required_nvarchar(value, raw, field)
+
+
+def _decode_nvarchar(raw: object, field: str) -> str:
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"{field} UTF-16 bytes must be bytes, got {type(raw).__name__}"
+        )
+    payload = bytes(raw)
+    if len(payload) % 2:
+        raise UnsupportedSourceValue(
+            f"{field} UTF-16 byte length must be even, got {len(payload)}"
+        )
+    try:
+        return payload.decode("utf-16-le")
+    except UnicodeDecodeError as exc:
+        raise UnsupportedSourceValue(
+            f"{field} contains unsupported UTF-16: {exc}"
+        ) from exc
 
 
 def _as_bit(value: object) -> bool:
