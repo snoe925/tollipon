@@ -1,7 +1,17 @@
-"""Full-scan PostgreSQL to DuckDB replication for the user table."""
+"""PostgreSQL to DuckDB replication for the user table.
+
+``sync_users`` is the full-scan baseline. ``sync_user_ranges`` applies
+changed source ranges using saved source hashes. The incremental path
+reuses the T010 checkpoint store and T011 PostgreSQL reader; it does not
+reimplement storage or encoding.
+"""
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,11 +19,45 @@ import duckdb
 import psycopg
 from psycopg.pq import TransactionStatus
 
+from tollipon.checkpoints import (
+    MissingBindingError,
+    RangeCheckpoint,
+    canonical_source_table,
+    ensure_target_table,
+    initialize_schema,
+    load_binding,
+    load_checkpoints,
+    replace_checkpoint,
+    resolve_target_table,
+    retire_range,
+    target_table_exists,
+    transition_binding,
+)
+from tollipon.postgres_user_ranges import (
+    ENCODING_VERSION,
+    PROJECTED_COLUMNS,
+    RANGE_SCHEME,
+    SOURCE_TABLE,
+    PostgresUserRangeReader,
+    RangeSummary,
+    clipped_range_bounds,
+    range_id_for_key,
+)
+
 # (id, email, display_name, active)
 UserRow = tuple[int, str, str | None, bool]
 
 _CREATE_TARGET_SQL = """
 CREATE TABLE IF NOT EXISTS "user" (
+    id BIGINT PRIMARY KEY,
+    email VARCHAR NOT NULL,
+    display_name VARCHAR,
+    active BOOLEAN NOT NULL
+)
+""".strip()
+
+_CREATE_INCREMENTAL_TARGET_SQL = """
+CREATE TABLE "user" (
     id BIGINT PRIMARY KEY,
     email VARCHAR NOT NULL,
     display_name VARCHAR,
@@ -33,10 +77,85 @@ _INSERT_SQL = (
 _UPDATE_SQL = (
     'UPDATE "user" SET email = ?, display_name = ?, active = ? WHERE id = ?'
 )
+_UPSERT_SQL = """
+INSERT INTO "user" (id, email, display_name, active)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (id) DO UPDATE SET
+    email = excluded.email,
+    display_name = excluded.display_name,
+    active = excluded.active
+""".strip()
+
+_TARGET_TABLE = '"user"'
+_SOURCE_COUNT_SQL = 'SELECT count(*)::bigint FROM public."user"'
+_SOURCE_DATABASE_SQL = "SELECT current_database()"
+_SOURCE_COLUMNS_SQL = """
+SELECT a.attname,
+       pg_catalog.format_type(a.atttypid, a.atttypmod),
+       a.attnotnull
+FROM pg_catalog.pg_attribute AS a
+JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relname = 'user'
+  AND c.relkind = 'r'
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY a.attnum
+""".strip()
+_SOURCE_PK_SQL = """
+SELECT a.attname
+FROM pg_catalog.pg_index AS i
+JOIN pg_catalog.pg_attribute AS a
+  ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+WHERE i.indrelid = 'public."user"'::regclass
+  AND i.indisprimary
+ORDER BY a.attnum
+""".strip()
+
+_EXPECTED_SOURCE_COLUMNS = (
+    ("id", "bigint", True),
+    ("email", "character varying", True),
+    ("display_name", "character varying", False),
+    ("active", "boolean", True),
+)
+_EXPECTED_TARGET_COLUMNS = (
+    ("id", "BIGINT", "NO"),
+    ("email", "VARCHAR", "NO"),
+    ("display_name", "VARCHAR", "YES"),
+    ("active", "BOOLEAN", "NO"),
+)
+
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
 
 
 class IdleSourceRequired(RuntimeError):
-    """Raised when ``sync_users`` is called with a non-idle source connection."""
+    """Raised when a sync call is given a non-idle source connection."""
+
+
+class InvalidSyncIdentity(ValueError):
+    """Raised when job_id or source_id is missing, empty or secret-bearing."""
+
+
+class UnsupportedSchemaError(RuntimeError):
+    """Raised when the source or target schema is not the supported user table."""
+
+
+class DestinationWriterBusy(RuntimeError):
+    """Raised when another writer already owns the destination file."""
+
+
+class AmbiguousTargetPath(ValueError):
+    """Raised when the destination path is a hardlink alias."""
+
+
+class IncompleteSummaryError(RuntimeError):
+    """Raised when source range summaries are not a complete enumeration."""
+
+
+class PayloadMismatchError(RuntimeError):
+    """Raised when fetched payload rows do not match the range summary."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +166,16 @@ class SyncResult:
     updated: int
     unchanged: int
     destination_only: int
+
+
+@dataclass(frozen=True, slots=True)
+class RangeSyncResult:
+    """Integer counts from one incremental range apply."""
+
+    ranges_skipped: int
+    ranges_applied: int
+    ranges_emptied: int
+    rows_fetched: int
 
 
 def sync_users(source: psycopg.Connection, target: Path) -> SyncResult:
@@ -85,12 +214,89 @@ def sync_users(source: psycopg.Connection, target: Path) -> SyncResult:
     )
 
 
-def _require_idle_source(source: psycopg.Connection) -> None:
+def sync_user_ranges(
+    source: psycopg.Connection,
+    target: Path,
+    *,
+    job_id: str,
+    source_id: str,
+) -> RangeSyncResult:
+    """Apply changed ``public."user"`` ranges into a DuckDB replica file.
+
+    ``job_id`` is the stable source-to-replica binding. ``source_id`` is an
+    explicit stable, non-secret operator identity for the logical source; it
+    is never inferred from host, credentials or the connection string.
+
+    The caller owns ``source`` and must present it idle. Exclusive destination
+    writer ownership is acquired for the whole run before the source snapshot
+    is opened. Schema and scope are validated before saved progress is
+    trusted. Each changed range upserts payload rows and replaces its
+    checkpoint in one destination transaction. Unchanged ranges are skipped
+    without payload fetches, replica scans or metadata rewrites. Emptied
+    ranges retire only checkpoint metadata and keep destination rows.
+    """
+    identity_job = _require_run_identity(job_id, "job_id")
+    identity_source = _require_run_identity(source_id, "source_id")
+    _require_idle_source(source, action="sync_user_ranges")
+    destination = _canonical_destination_path(target)
+
+    with _hold_destination_writer(destination):
+        database = _validate_source_schema(source)
+        scope_version = derive_scope_version(
+            source_id=identity_source, database=database
+        )
+        conn = _open_destination(destination)
+        reader: PostgresUserRangeReader | None = None
+        try:
+            _prepare_destination(
+                conn,
+                job_id=identity_job,
+                scope_version=scope_version,
+            )
+            reader = PostgresUserRangeReader(source)
+            reader.open()
+            return _apply_ranges(
+                conn,
+                reader,
+                source,
+                job_id=identity_job,
+                scope_version=scope_version,
+            )
+        finally:
+            if reader is not None:
+                reader.close()
+            conn.close()
+
+
+def derive_scope_version(*, source_id: str, database: str) -> str:
+    """Return the deterministic scope identity for the fixed user mapping."""
+    identity = _require_run_identity(source_id, "source_id")
+    database_name = _require_run_identity(database, "database")
+    payload = {
+        "columns": [
+            {"name": name, "nullable": not required, "type": data_type}
+            for name, data_type, required in _EXPECTED_SOURCE_COLUMNS
+        ],
+        "database": database_name,
+        "encoding": ENCODING_VERSION,
+        "filter": None,
+        "kind": "tollipon-user-scope-v1",
+        "mapping": list(PROJECTED_COLUMNS),
+        "range_scheme": RANGE_SCHEME,
+        "source_id": identity,
+        "source_table": SOURCE_TABLE,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _require_idle_source(
+    source: psycopg.Connection, *, action: str = "sync_users"
+) -> None:
     """Reject a caller-owned source that already has a transaction."""
     status = source.info.transaction_status
     if status != TransactionStatus.IDLE:
         raise IdleSourceRequired(
-            "sync_users requires an idle source connection with no open "
+            f"{action} requires an idle source connection with no open "
             f"transaction; current status is {status.name}"
         )
 
@@ -172,3 +378,374 @@ def _write_user_rows(
         conn.execute(_INSERT_SQL, row)
     for user_id, email, display_name, active in updates:
         conn.execute(_UPDATE_SQL, (email, display_name, active, user_id))
+
+
+def _require_run_identity(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise InvalidSyncIdentity(f"{field} must be a string")
+    text = value.strip()
+    if not text:
+        raise InvalidSyncIdentity(f"{field} must be a non-empty stable identity")
+    lowered = text.lower()
+    markers = ("://", "password=", "pwd=", "secret=", "token=")
+    if any(marker in lowered for marker in markers) or "\n" in text:
+        raise InvalidSyncIdentity(
+            f"{field} must be a non-secret identity, not a credential "
+            "or connection string"
+        )
+    return text
+
+
+def _canonical_destination_path(target: Path) -> Path:
+    path = Path(target).expanduser()
+    resolved = path.resolve()
+    if resolved.exists():
+        if not resolved.is_file():
+            raise AmbiguousTargetPath(
+                f"destination {resolved} is not a regular file"
+            )
+        if resolved.stat().st_nlink > 1:
+            raise AmbiguousTargetPath(
+                "destination hardlink aliases are not supported; "
+                f"{resolved} has multiple directory entries"
+            )
+    return resolved
+
+
+@contextmanager
+def _hold_destination_writer(path: Path) -> Iterator[None]:
+    key = str(path)
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.setdefault(key, threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise DestinationWriterBusy(
+            f"destination {path} already has an exclusive writer"
+        )
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _open_destination(path: Path) -> duckdb.DuckDBPyConnection:
+    try:
+        return duckdb.connect(str(path))
+    except duckdb.Error as exc:
+        message = str(exc).lower()
+        if "lock" in message:
+            raise DestinationWriterBusy(
+                f"destination {path} is locked by another writer"
+            ) from exc
+        raise
+
+
+def _source_query(
+    source: psycopg.Connection, sql: str
+) -> list[tuple[object, ...]]:
+    _require_idle_source(source, action="sync_user_ranges")
+    try:
+        with source.cursor() as cur:
+            cur.execute(sql)
+            rows = cur.fetchall()
+        return [tuple(row) for row in rows]
+    finally:
+        if source.info.transaction_status != TransactionStatus.IDLE:
+            source.rollback()
+
+
+def _validate_source_schema(source: psycopg.Connection) -> str:
+    database_rows = _source_query(source, _SOURCE_DATABASE_SQL)
+    if len(database_rows) != 1 or type(database_rows[0][0]) is not str:
+        raise UnsupportedSchemaError("source database identity is unavailable")
+    database = database_rows[0][0]
+    try:
+        columns = _source_query(source, _SOURCE_COLUMNS_SQL)
+        primary_key = _source_query(source, _SOURCE_PK_SQL)
+    except psycopg.Error as exc:
+        raise UnsupportedSchemaError(
+            'source table public."user" is missing or unreadable'
+        ) from exc
+    actual_columns = tuple(
+        (str(name), str(data_type), bool(not_null))
+        for name, data_type, not_null in columns
+    )
+    if actual_columns != _EXPECTED_SOURCE_COLUMNS:
+        raise UnsupportedSchemaError(
+            "source schema does not match the supported public.\"user\" "
+            f"columns and types: {actual_columns!r}"
+        )
+    pk_names = tuple(str(row[0]) for row in primary_key)
+    if pk_names != ("id",):
+        raise UnsupportedSchemaError(
+            f'source table public."user" primary key must be id, got {pk_names!r}'
+        )
+    _require_idle_source(source, action="sync_user_ranges")
+    return database
+
+
+def _validate_target_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    catalog = conn.execute("SELECT current_database()").fetchone()
+    if catalog is None or type(catalog[0]) is not str:
+        raise UnsupportedSchemaError("destination catalog is unavailable")
+    rows = conn.execute(
+        """
+        SELECT column_name, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_catalog = ? AND table_schema = 'main' AND table_name = 'user'
+        ORDER BY ordinal_position
+        """,
+        [catalog[0]],
+    ).fetchall()
+    if not rows:
+        rows = [
+            row[1:]
+            for row in conn.execute(
+                """
+                SELECT table_catalog, column_name, data_type, is_nullable,
+                       table_schema, table_name
+                FROM information_schema.columns
+                ORDER BY ordinal_position
+                """
+            ).fetchall()
+            if str(row[4]).lower() == "main" and str(row[5]).lower() == "user"
+        ]
+    actual = tuple(
+        (str(name).lower(), str(data_type).upper(), str(nullable).upper())
+        for name, data_type, nullable in rows
+    )
+    if actual != _EXPECTED_TARGET_COLUMNS:
+        raise UnsupportedSchemaError(
+            'destination schema does not match the supported "user" '
+            f"columns and types: {actual!r}"
+        )
+    pk_rows = conn.execute(
+        """
+        SELECT constraint_column_names
+        FROM duckdb_constraints()
+        WHERE constraint_type = 'PRIMARY KEY'
+          AND lower(schema_name) = 'main'
+          AND lower(table_name) = 'user'
+        """
+    ).fetchall()
+    pk_matches = [
+        tuple(str(col).lower() for col in columns) for (columns,) in pk_rows
+    ]
+    if pk_matches != [("id",)]:
+        raise UnsupportedSchemaError(
+            f'destination table "user" primary key must be id, got {pk_matches!r}'
+        )
+
+
+def _prepare_destination(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    job_id: str,
+    scope_version: str,
+) -> None:
+    canonical = resolve_target_table(conn, _TARGET_TABLE)
+    present = target_table_exists(conn, canonical)
+    if present:
+        _validate_target_schema(conn)
+    conn.begin()
+    try:
+        initialize_schema(conn)
+        created = ensure_target_table(
+            conn, canonical, _CREATE_INCREMENTAL_TARGET_SQL
+        )
+        if created or not present:
+            _validate_target_schema(conn)
+        binding = load_binding(conn, canonical)
+        desired = (job_id, canonical_source_table(SOURCE_TABLE), scope_version)
+        current = None
+        if binding is not None:
+            current = (binding.job_id, binding.source_table, binding.scope_version)
+        if current != desired:
+            transition_binding(
+                conn,
+                target_table=canonical,
+                job_id=job_id,
+                source_table=SOURCE_TABLE,
+                scope_version=scope_version,
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _apply_ranges(
+    conn: duckdb.DuckDBPyConnection,
+    reader: PostgresUserRangeReader,
+    source: psycopg.Connection,
+    *,
+    job_id: str,
+    scope_version: str,
+) -> RangeSyncResult:
+    summaries = _complete_summaries(reader, source)
+    canonical = resolve_target_table(conn, _TARGET_TABLE)
+    try:
+        checkpoints = load_checkpoints(conn, canonical)
+    except MissingBindingError:
+        checkpoints = ()
+    saved = {checkpoint.range_id: checkpoint for checkpoint in checkpoints}
+    current = {summary.range_id: summary for summary in summaries}
+    skipped = 0
+    applied = 0
+    emptied = 0
+    rows_fetched = 0
+    for range_id in sorted(set(saved) | set(current)):
+        summary = current.get(range_id)
+        checkpoint = saved.get(range_id)
+        if summary is None:
+            _retire_emptied_range(conn, canonical, range_id)
+            emptied += 1
+            continue
+        if _checkpoint_matches(checkpoint, summary, scope_version):
+            skipped += 1
+            continue
+        payload = reader.fetch_range(range_id)
+        _assert_payload_matches(range_id, summary, payload)
+        _commit_applied_range(
+            conn,
+            payload,
+            RangeCheckpoint(
+                job_id=job_id,
+                source_table=SOURCE_TABLE,
+                target_table=canonical,
+                scope_version=scope_version,
+                range_id=range_id,
+                source_sha256=summary.source_sha256,
+                source_count=summary.source_count,
+            ),
+        )
+        applied += 1
+        rows_fetched += len(payload)
+    return RangeSyncResult(
+        ranges_skipped=skipped,
+        ranges_applied=applied,
+        ranges_emptied=emptied,
+        rows_fetched=rows_fetched,
+    )
+
+
+def _complete_summaries(
+    reader: PostgresUserRangeReader,
+    source: psycopg.Connection,
+) -> tuple[RangeSummary, ...]:
+    summaries = reader.summaries()
+    seen: set[int] = set()
+    total = 0
+    previous: int | None = None
+    for summary in summaries:
+        if type(summary.range_id) is not int:
+            raise IncompleteSummaryError("summary range_id must be an integer")
+        if summary.range_id in seen:
+            raise IncompleteSummaryError(
+                f"summary enumeration repeated range {summary.range_id}"
+            )
+        if previous is not None and summary.range_id < previous:
+            raise IncompleteSummaryError(
+                "summary enumeration is not in range order"
+            )
+        if (
+            type(summary.source_sha256) is not bytes
+            or len(summary.source_sha256) != 32
+        ):
+            raise IncompleteSummaryError(
+                f"range {summary.range_id} digest is incomplete"
+            )
+        if type(summary.source_count) is not int or summary.source_count <= 0:
+            raise IncompleteSummaryError(
+                f"range {summary.range_id} count is incomplete"
+            )
+        seen.add(summary.range_id)
+        previous = summary.range_id
+        total += summary.source_count
+    source_count = _snapshot_source_count(source)
+    if total != source_count:
+        raise IncompleteSummaryError(
+            "source summaries are incomplete: "
+            f"range counts sum to {total}, snapshot has {source_count} rows"
+        )
+    return summaries
+
+
+def _snapshot_source_count(source: psycopg.Connection) -> int:
+    if source.info.transaction_status != TransactionStatus.INTRANS:
+        raise IncompleteSummaryError(
+            "source snapshot row count requires the open range snapshot"
+        )
+    with source.cursor() as cur:
+        cur.execute(_SOURCE_COUNT_SQL)
+        row = cur.fetchone()
+    if row is None or type(row[0]) is not int:
+        raise IncompleteSummaryError("source snapshot row count is unavailable")
+    return row[0]
+
+
+def _checkpoint_matches(
+    checkpoint: RangeCheckpoint | None,
+    summary: RangeSummary,
+    scope_version: str,
+) -> bool:
+    if checkpoint is None:
+        return False
+    return (
+        checkpoint.scope_version == scope_version
+        and checkpoint.source_count == summary.source_count
+        and checkpoint.source_sha256 == summary.source_sha256
+    )
+
+
+def _assert_payload_matches(
+    range_id: int,
+    summary: RangeSummary,
+    payload: tuple[UserRow, ...],
+) -> None:
+    if len(payload) != summary.source_count:
+        raise PayloadMismatchError(
+            f"range {range_id} payload count {len(payload)} "
+            f"does not match summary count {summary.source_count}"
+        )
+    lower, upper = clipped_range_bounds(range_id)
+    seen: set[int] = set()
+    for row in payload:
+        user_id = row[0]
+        if user_id < lower or user_id > upper or range_id_for_key(user_id) != range_id:
+            raise PayloadMismatchError(
+                f"payload key {user_id} is outside range {range_id} "
+                f"bounds [{lower}, {upper}]"
+            )
+        if user_id in seen:
+            raise PayloadMismatchError(
+                f"range {range_id} payload repeated key {user_id}"
+            )
+        seen.add(user_id)
+
+
+def _commit_applied_range(
+    conn: duckdb.DuckDBPyConnection,
+    payload: tuple[UserRow, ...],
+    checkpoint: RangeCheckpoint,
+) -> None:
+    conn.begin()
+    try:
+        for row in payload:
+            conn.execute(_UPSERT_SQL, row)
+        replace_checkpoint(conn, checkpoint)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _retire_emptied_range(
+    conn: duckdb.DuckDBPyConnection, target_table: str, range_id: int
+) -> None:
+    conn.begin()
+    try:
+        retire_range(conn, target_table=target_table, range_id=range_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
