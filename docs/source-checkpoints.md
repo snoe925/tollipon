@@ -4,7 +4,7 @@ This is the design for incremental replication after the [full-scan baseline](us
 
 ## Identity and storage
 
-Keep one table, `tollipon.source_ranges`, inside the destination database alongside the replicated table. For DuckDB both live in the same file. A checkpoint row has these logical fields.
+Keep the metadata inside the destination database alongside the replicated table. For DuckDB all three live in the same file: the replica table, `tollipon.source_ranges` and a small `tollipon.target_bindings` registry. The registry persists the single active job and scope even when there are zero populated ranges. A checkpoint row has these logical fields.
 
 | Field | Meaning |
 |---|---|
@@ -17,13 +17,13 @@ Keep one table, `tollipon.source_ranges`, inside the destination database alongs
 
 Use a unique key on job, table pair and range ID. Store the scope version as a value and require an exact match for reuse. Keep a single active scope per job and table pair. On a binding or version change, invalidate the entire old set in one transaction before applying the new scope. A crash during rebootstrap must never reactivate old entries, even if the configuration changes back. Never key by table name alone.
 
-Bind each managed target table to one job at a time and serialize writers. Switching jobs must invalidate previous bindings for that target, even if an old job may return. If the table is absent, create it and clear any surviving checkpoints for it together. If progress is missing, bootstrap from the source. Explicitly invalidate progress after a separate target restore, truncation or replacement. Missing or incompatible state must never count as a match.
+Bind each managed target table (canonical, fully qualified destination identity) to one job at a time and serialize writers across the entire run, not just individual range commits. The binding contains the stable job ID, source table and scope version. Switching jobs or scope must durably invalidate every prior checkpoint for that target and establish the new binding before any new-scope payload commit; never keep dormant checkpoints to reuse later. An interruption after that committed transition but before any payload is valid (bootstrap remains incomplete). An interruption before the transition commits must not have applied any new-scope data. If the table is absent, create it and clear any surviving checkpoints for it together. If progress or the binding is missing, bootstrap from the source. Explicitly invalidate progress after a separate target restore, truncation or replacement. Missing or incompatible state must never count as a match. Store mutations join the caller's transaction; the store never commits independently.
 
 ## Range definition and hashing
 
 For the first signed BIGINT key use `range_id = floor(id / 10000)`. Use exact integer or decimal arithmetic. For example, -1 belongs to range -1 and 0 belongs to range 0. Derive inclusive bounds in a wider type and clip to BIGINT before binding a range predicate. Only enumerate populated ranges and previously saved IDs. The sparse test key must never cause a walk through the gaps. Use the same predicates for the summary and payload queries, including any job filter.
 
-Compute a summary **inside the source engine** for each populated range. Feed all projected columns, including the key, in fixed column order and numeric key order. Specify an unambiguous byte representation with null tags, lengths and row boundaries. Preserve trailing spaces, Unicode and empty strings. Avoid locale-dependent formatting. Version the encoding and test it with engine-specific vectors. No destination digest is needed.
+Compute a summary **inside the source engine** for each populated range. Feed all projected columns, including the key, in fixed column order and numeric key order. Specify an unambiguous byte representation with null tags, lengths and row boundaries. Preserve trailing spaces, Unicode and empty strings. Avoid locale-dependent formatting. Version the encoding and test it with engine-specific vectors. For the initial PostgreSQL four-column fixture, freeze a simple encoding version documented with independently constructed bytes: signed 64-bit big-endian key, UTF-8 text with an explicit null/non-null tag and fixed-width byte length (not character length), one explicit boolean byte, and ordered row boundaries. An empty string must encode differently from NULL. Use exact integer arithmetic for bounds, including the signed extremes. Do not use JSON/text concatenation, delimiter-only encodings or implicit collation/locale-sensitive casts. Test vectors are not shared production encoder code. No destination digest is needed. A first implementation may aggregate framed bytes per range before hashing; report its bounded-row but potentially large-byte memory cost and fail rather than return a partial or truncated digest. Optimize after measurement.
 
 ## One run
 
