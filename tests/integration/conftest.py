@@ -1,18 +1,23 @@
 """Docker PostgreSQL lifecycle for integration tests.
 
-Docker is started only when a test requests ``pg_source``. The fixture yields a
-fresh psycopg connection and does not create ``public."user"``; T002's
-``seed(conn)`` owns that DDL.
+Docker is started only when a test requests ``pg_source`` or ``pg_handle``.
+The connection fixture yields a fresh psycopg connection and does not create
+``public."user"``; T002's ``seed(conn)`` owns that DDL.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -25,10 +30,29 @@ POLL_INTERVAL_SECONDS = 0.25
 PG_USER = "postgres"
 PG_DATABASE = "postgres"
 PG_CONTAINER_PORT = "5432"
+# Test-only override so isolation probes can use a known sentinel without
+# persisting the random fixture password. Unset in normal runs.
+TEST_PASSWORD_ENV = "TOLLIPON_PG_TEST_PASSWORD"
+# Parent-private path. The fixture publishes its generated name here before
+# Docker run so a parent can clean up after a pre-ready timeout.
+OWNERSHIP_RECORD_ENV = "TOLLIPON_PG_OWNERSHIP_RECORD"
+OWNER_LABEL = "tollipon.fixture-owner"
 
 
 class PostgresFixtureError(RuntimeError):
     """Raised when the disposable PostgreSQL container cannot be used."""
+
+
+@dataclass(frozen=True)
+class PostgresHandle:
+    """Identity of the disposable container owned by the current fixture."""
+
+    name: str
+    port: int
+    connection: psycopg.Connection
+
+    def __repr__(self) -> str:
+        return f"PostgresHandle(name={self.name!r}, port={self.port!r})"
 
 
 def _remaining(deadline: float) -> float:
@@ -73,12 +97,66 @@ def _container_logs(name: str, password: str) -> str:
     return _sanitize(_combined_output(result), password).strip()
 
 
-def _remove_container(name: str) -> None:
-    """Remove only this named container and the anonymous volumes it owns."""
+def _missing_container(detail: str) -> bool:
+    lowered = detail.lower()
+    return "no such container" in lowered or "no such object" in lowered
+
+
+def _inspect_owner_token(name: str, password: str) -> str | None:
+    """Return this container's owner token, or None if the container is absent."""
     try:
-        _docker(["rm", "-f", "-v", name], check=False, timeout=30)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        result = _docker(["inspect", name], check=False, timeout=15)
+    except FileNotFoundError as exc:
+        raise PostgresFixtureError(
+            f"Docker is required to inspect PostgreSQL container {name}."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PostgresFixtureError(
+            f"Timed out inspecting PostgreSQL container {name}."
+        ) from exc
+    if result.returncode == 0:
+        try:
+            payload = json.loads(result.stdout)
+            labels = payload[0].get("Config", {}).get("Labels") or {}
+        except (json.JSONDecodeError, IndexError, AttributeError, TypeError) as exc:
+            raise PostgresFixtureError(
+                f"Failed to read ownership label for PostgreSQL container {name}."
+            ) from exc
+        token = labels.get(OWNER_LABEL)
+        return token if isinstance(token, str) else ""
+    detail = _sanitize(_combined_output(result), password)
+    if _missing_container(detail):
+        return None
+    raise PostgresFixtureError(
+        f"Failed to inspect PostgreSQL container {name}: {detail}".rstrip()
+    )
+
+
+def _remove_container(name: str, password: str = "", owner_token: str = "") -> None:
+    """Remove this container only when its ownership label matches this run."""
+    current = _inspect_owner_token(name, password)
+    if current is None:
         return
+    if not owner_token or current != owner_token:
+        return
+    try:
+        result = _docker(["rm", "-f", "-v", name], check=False, timeout=30)
+    except FileNotFoundError as exc:
+        raise PostgresFixtureError(
+            f"Docker is required to remove PostgreSQL container {name}."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PostgresFixtureError(
+            f"Timed out removing PostgreSQL container {name}."
+        ) from exc
+    if result.returncode == 0:
+        return
+    detail = _sanitize(_combined_output(result), password)
+    if _missing_container(detail):
+        return
+    raise PostgresFixtureError(
+        f"Failed to remove PostgreSQL container {name}: {detail}".rstrip()
+    )
 
 
 def _require_docker(password: str, deadline: float) -> None:
@@ -189,53 +267,121 @@ def _wait_until_ready(
     )
 
 
-@pytest.fixture
-def pg_source() -> Iterator[psycopg.Connection]:
-    """Yield a fresh connection to a unique disposable PostgreSQL 17 container."""
+def _start_container(
+    name: str, password: str, owner_token: str, deadline: float
+) -> None:
+    run_env = os.environ.copy()
+    run_env["POSTGRES_PASSWORD"] = password
+    try:
+        _docker(
+            [
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "--label",
+                f"{OWNER_LABEL}={owner_token}",
+                "--env",
+                "POSTGRES_PASSWORD",
+                "--publish",
+                "127.0.0.1::5432",
+                IMAGE,
+            ],
+            timeout=_remaining(deadline),
+            env=run_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        logs = _container_logs(name, password)
+        raise PostgresFixtureError(
+            f"Timed out starting PostgreSQL container {name}.\nLogs:\n{logs}"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        logs = _container_logs(name, password)
+        detail = _sanitize(_combined_output(exc), password)
+        raise PostgresFixtureError(
+            f"Failed to start PostgreSQL container {name}: {detail}\nLogs:\n{logs}"
+        ) from exc
+
+
+def _publish_ownership_record(name: str, owner_token: str) -> None:
+    record_path = os.environ.get(OWNERSHIP_RECORD_ENV)
+    if not record_path:
+        return
+    target = Path(record_path)
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(
+        json.dumps({"name": name, "token": owner_token}),
+        encoding="utf-8",
+    )
+    temporary.replace(target)
+
+
+def _raise_with_cleanup(
+    primary: BaseException | None,
+    cleanup_errors: list[BaseException],
+) -> None:
+    errors: list[BaseException] = []
+    if primary is not None:
+        errors.append(primary)
+    errors.extend(cleanup_errors)
+    if not errors:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    raise BaseExceptionGroup(
+        "PostgreSQL fixture failed and cleanup also failed",
+        errors,
+    )
+
+
+@contextmanager
+def postgres_container() -> Iterator[PostgresHandle]:
+    """Start one uniquely named container and always attempt owned cleanup."""
     name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
-    password = secrets.token_urlsafe(24)
+    owner_token = uuid.uuid4().hex
+    password = os.environ.get(TEST_PASSWORD_ENV) or secrets.token_urlsafe(24)
     conn: psycopg.Connection | None = None
-    # Register cleanup by unique name before launch so a failed start still
-    # removes only this container.
+    _publish_ownership_record(name, owner_token)
     try:
         startup_deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
         _require_docker(password, startup_deadline)
         _ensure_image(password, startup_deadline)
-
-        run_env = os.environ.copy()
-        run_env["POSTGRES_PASSWORD"] = password
-        try:
-            _docker(
-                [
-                    "run",
-                    "--detach",
-                    "--name",
-                    name,
-                    "--env",
-                    "POSTGRES_PASSWORD",
-                    "--publish",
-                    "127.0.0.1::5432",
-                    IMAGE,
-                ],
-                timeout=_remaining(startup_deadline),
-                env=run_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            logs = _container_logs(name, password)
-            raise PostgresFixtureError(
-                f"Timed out starting PostgreSQL container {name}.\nLogs:\n{logs}"
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            logs = _container_logs(name, password)
-            detail = _sanitize(_combined_output(exc), password)
-            raise PostgresFixtureError(
-                f"Failed to start PostgreSQL container {name}: {detail}\nLogs:\n{logs}"
-            ) from exc
-
+        _start_container(name, password, owner_token, startup_deadline)
         port = _published_port(name, password, startup_deadline)
         conn = _wait_until_ready(name, port, password)
-        yield conn
+        yield PostgresHandle(name=name, port=port, connection=conn)
     finally:
+        primary = sys.exception()
+        cleanup_errors: list[BaseException] = []
         if conn is not None:
-            conn.close()
-        _remove_container(name)
+            try:
+                conn.close()
+            except psycopg.Error as exc:
+                cleanup_errors.append(
+                    PostgresFixtureError(
+                        "Failed to close the PostgreSQL fixture connection: "
+                        f"{_sanitize(str(exc), password)}"
+                    )
+                )
+        try:
+            _remove_container(name, password, owner_token)
+        except PostgresFixtureError as exc:
+            cleanup_errors.append(exc)
+        # Drop the secret before leaving this frame so a later traceback
+        # cannot recover it from these locals.
+        password = ""
+        if cleanup_errors:
+            _raise_with_cleanup(primary, cleanup_errors)
+
+
+@pytest.fixture
+def pg_handle() -> Iterator[PostgresHandle]:
+    """Yield the current fixture's container name, port and connection."""
+    with postgres_container() as handle:
+        yield handle
+
+
+@pytest.fixture
+def pg_source(pg_handle: PostgresHandle) -> Iterator[psycopg.Connection]:
+    """Yield a fresh connection to a unique disposable PostgreSQL 17 container."""
+    yield pg_handle.connection

@@ -55,6 +55,18 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - Verified [PR #8](https://github.com/snoe925/tollipon/pull/8) merged the independently approved head. First real replica is implemented, but the full-scan acceptance milestone is still open.
 - Opened and sent Grok three independent tasks: [T005 (#10)](https://github.com/snoe925/tollipon/issues/10), [T006 (#12)](https://github.com/snoe925/tollipon/issues/12), [T007 (#11)](https://github.com/snoe925/tollipon/issues/11). T008 remains in review; T009 is gated on all four.
 
+### 2027-01-01 — T008 ownership re-review
+
+- [PR #9](https://github.com/snoe925/tollipon/pull/9) head `16fcc70f95c733f3d5d52bea422f6a6c6402d192`: the timeout-before-record regression is present, but the new bare-name environment override introduces a cross-run cleanup risk if a preexisting same-name container causes Docker start to fail. Requested an early fixture-generated ownership record or verified token and a same-name decoy regression. Recorded comment and notified Grok; no merge authorized.
+
+### 2027-01-01 — Validation PR reviews
+
+- [T007 PR #13](https://github.com/snoe925/tollipon/pull/13) head `d11086f06409338fd3826037e81b247e06dcef07`: **approved**. Real destination writes followed by failure, committed rollback snapshot, clean retry and zero-write replay. [CI](https://github.com/snoe925/tollipon/actions/runs/53163663270) passed.
+- [T005 PR #14](https://github.com/snoe925/tollipon/pull/14) head `d78a1ed8fb7a2c486851fcc53caf53d891727bc3`: **changes required**. Step 5 matches spec, but write spy can miss same-data rewrites via CREATE OR REPLACE or forwarded mutation APIs. Requested fail-closed replay instrumentation and negative regression.
+- [T008 PR #9](https://github.com/snoe925/tollipon/pull/9) head `c1e7ea8fa3ee8e3392862b547043cf2a119e9756`: **approved**. Removed bare-name override, fixture publishes ownership before launch and matches owner label; real collision and timeout regressions. [CI](https://github.com/snoe925/tollipon/actions/runs/53163755664) passed.
+- [T006 PR #15](https://github.com/snoe925/tollipon/pull/15) head `de45ab434ad41d0f9ece22fc058334132b94f8ce`: **approved**. Six real database value cases satisfy typed exactness requirements; [CI](https://github.com/snoe925/tollipon/actions/runs/53163793023) passed.
+- Verdicts and exact reviewed SHAs recorded in PR review comments; Grok informed. No independent local rerun. Merge ownership remains with Grok; T009 waits for all four validation tasks to land.
+
 **Review checkpoint (implementation):** `1427582ce5832fb02a341e02c201a1ba6d9a1940`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
