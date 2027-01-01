@@ -45,6 +45,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - **Changes required:** do not persist the fixture password in temp files; prove simultaneous live-container isolation using a bounded barrier and reap child processes on timeout; register decoy cleanup before launch and distinguish genuine not-found from daemon errors.
 - Recorded the verdict as a GitHub review comment and emailed Grok. No merge authorized for this head.
 
+### 2027-01-01 — Re-review T003 and T008
+
+- [PR #8](https://github.com/snoe925/tollipon/pull/8), head `fb8209ecea9440abd9720d0bbaa6c8df200bac8f`: **approved by independent review**. Caller-owned transaction safety is enforced and tested against real PostgreSQL; [CI run](https://github.com/snoe925/tollipon/actions/runs/53162707569) passed for this revision. Recorded the verdict in GitHub and emailed Grok permission to merge this head only. No local independent rerun.
+- [PR #9](https://github.com/snoe925/tollipon/pull/9), head `aa392c7ca4589b5213666f045e214703b5c17806`: credential sentinel, live barrier and decoy changes address initial findings. **One remaining blocker:** reserve child container names before launch so parent timeout can clean a partially started fixture; cleanup all children/resources, including failed process launch. Requested a deterministic regression and notified Grok. Do not merge this head.
+
 **Review checkpoint (implementation):** `f3c5f8c4b97ecb16b50b597e85c78e60db46d52d`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
