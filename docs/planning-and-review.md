@@ -20,6 +20,13 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - T001 is the next dependency, now tracked by [issue #4](https://github.com/snoe925/tollipon/issues/4). The fixture must supply a fresh connection and leave table creation to T002's `seed(conn)`. Preserve the integration marker already added by T002. After T001, prioritize T003 and run T008 in parallel.
 - No new product architecture decisions. The [one-way replication decision](decisions/0001-one-way-replication.md) and [checkpoint contract](source-checkpoints.md) remain authoritative.
 
-**Review checkpoint (implementation):** `4b39270b5f78e9c56ad3785092de8eea0b258eb5`
+### 2027-01-01 — T001 merged
+
+- [PR #5](https://github.com/snoe925/tollipon/pull/5) merged; [issue #4](https://github.com/snoe925/tollipon/issues/4) closed. Reviewed fixture and smoke-test diff. PR and [main CI](https://github.com/snoe925/tollipon/actions/runs/53160015461) both report success; PR reports ten tests on each Python version, including a real Docker smoke test. No independent rerun performed by the planning lead.
+- Opened [T003 issue #7](https://github.com/snoe925/tollipon/issues/7) as the highest priority and [T008 issue #6](https://github.com/snoe925/tollipon/issues/6) in parallel.
+- T008 now explicitly covers two review findings: smoke test counts all containers with a shared name prefix instead of identifying its own; cleanup ignores removal failures. Both can undermine concurrent-run evidence. T003 may proceed independently.
+- No full-scan milestone completion yet; T003 must show exact data and counts.
+
+**Review checkpoint (implementation):** `f3c5f8c4b97ecb16b50b597e85c78e60db46d52d`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
