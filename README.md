@@ -2,9 +2,11 @@
 
 Tollipon is a project for one-way database migration and replication. The source owns the data. Each downstream replica keeps its own progress.
 
-**Status** — Early design. The first [acceptance test](docs/user-sync.md) targets a full scan from PostgreSQL to DuckDB. Incremental replication and the SQL Server path are planned work.
+**Status** — The demonstrated path is a full scan from PostgreSQL to DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL, copies the [worked example](docs/user-sync.md) rows, and checks recovery, isolation, drift and value boundaries. Saved source hashes ([T010](tasks/T010-checkpoint-store.md)/[T011](tasks/T011-postgres-ranges.md)) and the SQL Server 2022 fixture with pymssql ([T017](tasks/T017-mssql-fixture.md), [SQL Server plan](docs/sqlserver.md)) are planned work.
 
 ## How incremental replication will work
+
+This path is planned. It is not implemented yet.
 
 1. Ask the source database for a SHA-256 digest and row count for each primary-key range.
 2. Compare those summaries with the last source summaries applied to this replica.
@@ -19,13 +21,61 @@ See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoi
 
 ## Development
 
-From a fresh clone with uv installed, run
+### Prerequisites
+
+- [uv](https://docs.astral.sh/uv/)
+- Python 3.13 or 3.14
+- A working local `docker` command and daemon
+- Network access for the first dependency install and the PostgreSQL image pull (`postgres:17-bookworm`)
+
+### Fresh clone
 
 ```sh
+git clone https://github.com/snoe925/tollipon.git
+cd tollipon
+uv sync
 uv run python -m pytest
 ```
 
-The planned integration suite also requires a working local Docker command and access to first-run downloads. Pytest will manage PostgreSQL. DuckDB will run in the test process.
+The default command is `uv run python -m pytest`. It collects the integration suite, including `tests/integration/test_user_sync.py::test_user_sync`. Pytest starts PostgreSQL in Docker. DuckDB runs in the test process. No Compose file, credentials, environment file or marker selection is required.
+
+Locked install and lint, as CI runs them:
+
+```sh
+uv sync --locked --all-groups
+uv run ruff check
+uv run python -m pytest
+```
+
+### Missing Docker
+
+The default suite fails when `docker` is missing from `PATH` or the daemon is unavailable.
+
+When the `docker` command is absent, fixture setup reports:
+
+```text
+Docker is required for PostgreSQL integration tests; install Docker and ensure the docker command is on PATH.
+```
+
+When the command is present but the daemon cannot be reached, fixture setup reports:
+
+```text
+Docker is installed but the daemon is unavailable. Start Docker and retry.
+```
+
+Install Docker, confirm `docker version` succeeds, and rerun `uv run python -m pytest`. Isolation checks that invoke `docker` directly can also fail with `FileNotFoundError` for the missing executable. Cleanup after a missing-Docker setup failure can wrap the fixture error in an `ExceptionGroup`.
+
+A fast subset that does not start PostgreSQL still runs without Docker:
+
+```sh
+uv run python -m pytest -m "not integration"
+```
+
+### Planned work
+
+- [T010](tasks/T010-checkpoint-store.md) and [T011](tasks/T011-postgres-ranges.md): saved source hashes and PostgreSQL range summaries
+- [T017](tasks/T017-mssql-fixture.md): optional SQL Server 2022 Developer fixture with pymssql, as described in the [SQL Server plan](docs/sqlserver.md)
+- Later SQL Server full scan, SQL Server range summaries, audit and range experiments
 
 ## The name
 
