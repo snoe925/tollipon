@@ -7,8 +7,11 @@ closed and never counts as a match.
 
 Destination identity follows DuckDB rules: identifiers are ASCII
 case-insensitive even when quoted, and only a persistent table in the local
-file catalog is a managed target. Source names follow PostgreSQL rules:
-unquoted identifiers fold to lowercase and quoted identifiers keep their case.
+file catalog is a managed target. The durable key is the file-relative
+schema and table; the current catalog name is used only to qualify SQL and
+lookups, so renaming the replica file cannot resurrect old progress. Source
+names follow PostgreSQL rules: unquoted identifiers fold to lowercase and
+quoted identifiers keep their case.
 """
 
 from __future__ import annotations
@@ -118,9 +121,9 @@ def initialize_schema(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def resolve_target_table(conn: duckdb.DuckDBPyConnection, name: str) -> str:
-    """Return the canonical persistent local destination identity."""
-    catalog, schema, table = _parse_target_name(conn, name)
-    return _qualify(catalog, schema, table)
+    """Return the canonical file-relative destination identity."""
+    _catalog, schema, table = _parse_target_name(conn, name)
+    return _qualify(schema, table)
 
 
 def canonical_source_table(name: str) -> str:
@@ -140,7 +143,8 @@ def canonical_source_table(name: str) -> str:
 
 def target_table_exists(conn: duckdb.DuckDBPyConnection, target_table: str) -> bool:
     """Return whether the persistent local destination table is present."""
-    catalog, schema, table = _unquote_parts(resolve_target_table(conn, target_table))
+    catalog = _local_catalog(conn)
+    schema, table = _unquote_parts(resolve_target_table(conn, target_table))
     return _persistent_table(conn, catalog, schema, table) is not None
 
 
@@ -691,6 +695,8 @@ def _binding_from_row(
     )
     if binding.target_table != expected_target:
         raise MalformedCheckpointState("binding target identity is not canonical")
+    if _durable_target_key(binding.target_table) != binding.target_table:
+        raise MalformedCheckpointState("binding target identity is not canonical")
     if canonical_source_table(binding.source_table) != binding.source_table:
         raise MalformedCheckpointState("binding source identity is not canonical")
     return binding
@@ -880,8 +886,15 @@ def _qualify(*parts: str) -> str:
     return ".".join(_quote_ident(part) for part in parts)
 
 
-def _unquote_parts(canonical: str) -> tuple[str, str, str]:
+def _durable_target_key(name: str) -> str:
+    schema, table = _unquote_parts(name)
+    return _qualify(_ascii_lower(schema), _ascii_lower(table))
+
+
+def _unquote_parts(canonical: str) -> tuple[str, str]:
     parts = _parse_qualified_name(canonical)
-    if len(parts) != 3:
-        raise MalformedCheckpointState("canonical target identity must have three parts")
-    return parts[0][0], parts[1][0], parts[2][0]
+    if len(parts) != 2:
+        raise MalformedCheckpointState(
+            "canonical target identity must be file-relative schema and table"
+        )
+    return parts[0][0], parts[1][0]

@@ -1015,6 +1015,8 @@ def test_case_and_quote_aliases_share_one_target_binding(tmp_path: Path) -> None
         conn.close()
     assert rows == [(first.target_table, _JOB_A)]
     assert leftover == (0,)
+    assert first.target_table == '"main"."user"'
+    assert "replica" not in first.target_table
 
 
 def test_quoted_source_names_are_not_case_folded(tmp_path: Path) -> None:
@@ -1270,5 +1272,89 @@ def test_malformed_schema_and_duplicate_range_ids_fail_closed(
             load_checkpoints(conn, _TARGET_USER)
     finally:
         conn.close()
+
+
+def test_rename_job_switch_does_not_resurrect_old_progress(tmp_path: Path) -> None:
+    original = tmp_path / "replica-a.duckdb"
+    renamed = tmp_path / "replica-b.duckdb"
+    _bootstrap_file(original)
+    stale = _checkpoint(digest_seed=11, source_count=4)
+    _bind_and_store(original, checkpoints=(stale,))
+    assert _read_checkpoints(original)[0].source_sha256 == stale.source_sha256
+
+    original.rename(renamed)
+    conn = _open(renamed)
+    try:
+        conn.begin()
+        switched = transition_binding(
+            conn,
+            target_table=_TARGET_USER,
+            job_id=_JOB_B,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_B,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert switched.job_id == _JOB_B
+    assert switched.target_table == '"main"."user"'
+    assert _read_checkpoints(renamed) == ()
+
+    renamed.rename(original)
+    conn = _open(original)
+    try:
+        conn.begin()
+        restored = transition_binding(
+            conn,
+            target_table="MAIN.USER",
+            job_id=_JOB_A,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_A,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert restored.job_id == _JOB_A
+    assert restored.target_table == switched.target_table
+    loaded = _read_checkpoints(original, '"MAIN"."USER"')
+    assert loaded == ()
+    conn = _reopen_readonly(original)
+    try:
+        bindings = conn.execute(
+            "SELECT target_table, job_id, scope_version FROM tollipon.target_bindings"
+        ).fetchall()
+        leftover = conn.execute(
+            "SELECT COUNT(*) FROM tollipon.source_ranges"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert bindings == [('"main"."user"', _JOB_A, _SCOPE_A)]
+    assert leftover == (0,)
+
+
+def test_same_scope_progress_survives_simple_rename(tmp_path: Path) -> None:
+    original = tmp_path / "replica-a.duckdb"
+    renamed = tmp_path / "replica-b.duckdb"
+    _bootstrap_file(original)
+    stored = (
+        _checkpoint(range_id=-1, digest_seed=3, source_count=1),
+        _checkpoint(range_id=0, digest_seed=6, source_count=2),
+    )
+    _bind_and_store(original, checkpoints=stored)
+    before_binding = _read_binding(original)
+    before_rows = _read_checkpoints(original)
+
+    original.rename(renamed)
+    after_binding = _read_binding(renamed, "MAIN.USER")
+    after_rows = _read_checkpoints(renamed, '"main"."user"')
+    assert after_binding == before_binding
+    assert after_rows == before_rows
+    assert after_binding is not None
+    assert after_binding.target_table == '"main"."user"'
+    assert [row.source_sha256 for row in after_rows] == [
+        item.source_sha256 for item in stored
+    ]
 
 
