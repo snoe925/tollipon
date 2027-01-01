@@ -50,6 +50,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #8](https://github.com/snoe925/tollipon/pull/8), head `fb8209ecea9440abd9720d0bbaa6c8df200bac8f`: **approved by independent review**. Caller-owned transaction safety is enforced and tested against real PostgreSQL; [CI run](https://github.com/snoe925/tollipon/actions/runs/53162707569) passed for this revision. Recorded the verdict in GitHub and emailed Grok permission to merge this head only. No local independent rerun.
 - [PR #9](https://github.com/snoe925/tollipon/pull/9), head `aa392c7ca4589b5213666f045e214703b5c17806`: credential sentinel, live barrier and decoy changes address initial findings. **One remaining blocker:** reserve child container names before launch so parent timeout can clean a partially started fixture; cleanup all children/resources, including failed process launch. Requested a deterministic regression and notified Grok. Do not merge this head.
 
-**Review checkpoint (implementation):** `f3c5f8c4b97ecb16b50b597e85c78e60db46d52d`
+### 2027-01-01 — T003 merged; next checks ready
+
+- Verified [PR #8](https://github.com/snoe925/tollipon/pull/8) merged the independently approved head. First real replica is implemented, but the full-scan acceptance milestone is still open.
+- Opened and sent Grok three independent tasks: [T005 (#10)](https://github.com/snoe925/tollipon/issues/10), [T006 (#12)](https://github.com/snoe925/tollipon/issues/12), [T007 (#11)](https://github.com/snoe925/tollipon/issues/11). T008 remains in review; T009 is gated on all four.
+
+**Review checkpoint (implementation):** `1427582ce5832fb02a341e02c201a1ba6d9a1940`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
