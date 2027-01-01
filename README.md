@@ -85,13 +85,12 @@ On native Linux x86-64 with Docker, after accepting the SQL Server Developer EUL
 ACCEPT_EULA=Y uv run --extra mssql python -m pytest --run-mssql
 ```
 
-That command starts a disposable SQL Server 2022 container with a pinned image digest, waits with pymssql `SELECT 1`, and checks Unicode `NVARCHAR`, `BIT`/`BIGINT` driver values, and a SELECT-only replication login. See [T017](tasks/T017-mssql-fixture.md) and the [SQL Server plan](docs/sqlserver.md).
+That command starts a disposable SQL Server 2022 container with a pinned image digest, waits with pymssql `SELECT 1`, and checks Unicode `NVARCHAR`, `BIT`/`BIGINT` driver values, and a SELECT-only replication login. The same opt-in command also runs the SQL Server to PostgreSQL full-scan baseline. See [T017](tasks/T017-mssql-fixture.md), [T004](tasks/T004-sqlserver.md) and the [SQL Server plan](docs/sqlserver.md).
 
 ### Planned work
 
-- [T010](tasks/T010-checkpoint-store.md) and [T011](tasks/T011-postgres-ranges.md): saved source hashes and PostgreSQL range summaries
-- [T004](tasks/T004-sqlserver.md): SQL Server to PostgreSQL full scan
-- Later SQL Server range summaries, audit and range experiments
+- [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
+- Later audit and range experiments
 
 ## The name
 
