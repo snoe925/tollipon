@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,9 @@ class MssqlHandle:
     admin: Any
     mutation: Any
     replication: Any
+    admin_password: str = field(repr=False)
+    mutation_password: str = field(repr=False)
+    replication_password: str = field(repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -87,6 +90,27 @@ class MssqlHandle:
             f"name={self.name!r}, port={self.port!r}, "
             f"database={self.database!r}, "
             f"product_version={self.product_version!r})"
+        )
+
+    def connect_admin(self) -> Any:
+        """Open a fresh administrator connection owned by the caller."""
+        return _connect(
+            self.port, ADMIN_USER, self.admin_password, self.database
+        )
+
+    def connect_mutation(self) -> Any:
+        """Open a fresh mutation connection owned by the caller."""
+        return _connect(
+            self.port, MUTATION_USER, self.mutation_password, self.database
+        )
+
+    def connect_replication(self) -> Any:
+        """Open a fresh SELECT-only replication connection owned by the caller."""
+        return _connect(
+            self.port,
+            REPLICATION_USER,
+            self.replication_password,
+            self.database,
         )
 
 
@@ -875,6 +899,9 @@ def mssql_container() -> Iterator[MssqlHandle]:
             admin=admin,
             mutation=mutation,
             replication=replication,
+            admin_password=admin_password,
+            mutation_password=mutation_password,
+            replication_password=replication_password,
         )
     except Exception as exc:  # noqa: BLE001
         raise _fresh_public_error(exc, *secrets_to_hide) from None

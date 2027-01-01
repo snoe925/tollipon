@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psycopg
@@ -57,9 +57,14 @@ class PostgresHandle:
     name: str
     port: int
     connection: psycopg.Connection
+    password: str = field(repr=False)
 
     def __repr__(self) -> str:
         return f"PostgresHandle(name={self.name!r}, port={self.port!r})"
+
+    def connect(self) -> psycopg.Connection:
+        """Open a fresh connection owned by the caller."""
+        return _connect(self.port, self.password)
 
 
 def _remaining(deadline: float) -> float:
@@ -356,7 +361,9 @@ def postgres_container() -> Iterator[PostgresHandle]:
         _start_container(name, password, owner_token, startup_deadline)
         port = _published_port(name, password, startup_deadline)
         conn = _wait_until_ready(name, port, password)
-        yield PostgresHandle(name=name, port=port, connection=conn)
+        yield PostgresHandle(
+            name=name, port=port, connection=conn, password=password
+        )
     finally:
         primary = sys.exception()
         cleanup_errors: list[BaseException] = []
