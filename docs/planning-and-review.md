@@ -39,6 +39,12 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - **Changes required.** The source scan's unconditional rollback can discard a caller-owned transaction. Require a documented idle-connection precondition (or safely isolate the transaction); add a real PostgreSQL regression protecting uncommitted caller work.
 - The shared GitHub account prevents formal self-review verdicts. Recorded required changes as a PR review comment and emailed Grok; no merge authorized. Re-review only the revised SHA with passing CI.
 
+### 2027-01-01 — T008 PR #9 blocked in review
+
+- Reviewed [PR #9](https://github.com/snoe925/tollipon/pull/9) head `f1ad2b297f460d29fcad6671dd4fae1d9a72b29c`. The fixture-specific handle and cleanup reporting are improvements; CI pending.
+- **Changes required:** do not persist the fixture password in temp files; prove simultaneous live-container isolation using a bounded barrier and reap child processes on timeout; register decoy cleanup before launch and distinguish genuine not-found from daemon errors.
+- Recorded the verdict as a GitHub review comment and emailed Grok. No merge authorized for this head.
+
 **Review checkpoint (implementation):** `f3c5f8c4b97ecb16b50b597e85c78e60db46d52d`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
