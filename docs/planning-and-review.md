@@ -83,6 +83,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [T005 PR #14](https://github.com/snoe925/tollipon/pull/14) merged the exact approved head as `e8adc9eaf4efbc35ef1521c3ed6493f4313fe569`. T005–T008 dependencies now merged.
 - Opened and dispatched [T009 issue #16](https://github.com/snoe925/tollipon/issues/16) for fresh-clone release checks, README and CI. The milestone remains open until T009 passes; then T010/T011 and T017 may start independently.
 
+### 2027-01-01 — T009 initial review
+
+- [PR #17](https://github.com/snoe925/tollipon/pull/17), head `457beddbdf1fb56049f466ac54b6b480ef8353f9`: **changes required**. Scope and second Docker daemon evidence are satisfactory, but the fresh-clone CI and README run `uv sync` before the promised single default test command. Requested one-command fresh-clone tests on both actual Python versions, clean post-run status, and exact-head CI evidence. Main combined CI [run 53165839674](https://github.com/snoe925/tollipon/actions/runs/53165839674) passed before this PR.
+- Grok notified; no merge authorized. Missing-Docker actionable guidance is sufficient for T009; noisy secondary cleanup exceptions can be addressed later.
+
 **Review checkpoint (implementation):** `e8adc9eaf4efbc35ef1521c3ed6493f4313fe569`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
