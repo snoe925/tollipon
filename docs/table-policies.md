@@ -1,6 +1,6 @@
 # Table refresh policies
 
-**Proposed interface.** [Decision 0003](decisions/0003-refresh-policies.md) records the agreed direction. The examples are design targets. No policy API ships in the current release. For work order and prerequisites, see the [roadmap](roadmap.md#4-table-refresh-policies).
+**Available now.** Python table policies, optional JSON exchange and a deterministic in-memory date planner. Run `uv run python examples/account_history.py` from the repository root. The [roadmap](roadmap.md#4-table-refresh-policies) separates this work from the planned database integration. See [decision 0003](decisions/0003-refresh-policies.md) for the design.
 
 ## Start in Python
 
@@ -29,7 +29,37 @@ def account_policy(table, *, minutes=15, history_start=None):
 policy = account_policy("AccountHistory")
 ```
 
-Call the same factory from a script, notebook or worker. For example, a test job could choose `account_policy("AccountHistory", minutes=60)` before its first run. The returned Python object is the input to both operations.
+Call the [same factory](../examples/account_history.py) from a script, notebook or worker. Supply single Python identifiers for the table and column names, preserving case. Use tuples for the ordered key and tiers.
+
+### Plan without a database
+
+```python
+from datetime import UTC, date, datetime
+from tollipon.planner import Checked, Coverage, plan_dates
+
+clock = datetime(2027, 1, 14, 10, tzinfo=UTC)
+bounds = dict(source_min=date(2027, 1, 1), source_max=clock.date())
+seed = plan_dates(policy, as_of=clock, **bounds)
+assert len(seed.selected) == 14
+
+# Simulate success for the entire seed. Never record unfinished work.
+checks = {item.day: Checked(clock, charged=item.charged) for item in seed.selected}
+coverage = Coverage(policy, completed_through=clock.date(), checks=checks)
+next_run = plan_dates(policy, as_of=clock + timedelta(minutes=15),
+                      coverage=coverage, **bounds)
+assert len(next_run.selected) == 8
+```
+
+Supply actual source date bounds, or two `None` values for an empty source. The planner includes calendar gaps through the source date and rechecks previously covered dates even if the source shrinks. Use an aware UTC clock. The planner performs no I/O and never modifies its inputs.
+
+- Omit coverage for an initial copy. For an interrupted seed, pass `completed_through=None` and the checks already committed. For later runs keep the last fully completed window date until all its required work succeeds. An empty completed seed still needs that date.
+- `selected` lists work in tier order with a reason, date, previous deadline when known and a flag indicating whether success consumes quota. Save the source view time and charge flag exactly once for each committed check. The last check's tier determines its deadline even when a date ages into a slower tier.
+- `deferred` lists unfinished historical work blocked by quota. `excluded` lists dates skipped by a disabled tier. `excluded_before` reports the fixed cutoff without enumerating excluded history. Future early rotations outside the budget are neither overdue nor deferred.
+- `history_used` counts today's committed charges. `history_remaining` is projected after the proposed selection succeeds. `rotation_days` and `insufficient_capacity` compare a **fixed** historical set with the daily budget. They cannot guarantee a deadline for a growing source.
+
+### Planned database calls
+
+The following T022 example describes future integration. The current planner reads neither connection nor file.
 
 ```python
 from tollipon import preview_table, sync_table
@@ -97,7 +127,9 @@ These are example values. Accept strictly increasing nonnegative day bounds, one
 
 Apply the lower bound before scheduling any work, including retries, catch-up and historical rotation. Reject a manual replay outside the scope. Check for earlier source minima only within eligible dates. Excluded dates create no checkpoints, deadlines or quota charges. They cannot block window completion.
 
-For 730 equally populated dates with no cutoff, eight recent dates cover about 1.1% of the rows. There are 23 daily dates and 699 historical dates. At 25 distinct historical dates per day, a fixed historical set needs 28 successful days to visit. At 20 it needs 35, so a 30-day target is infeasible at that rate. These counts describe eligibility. Actual source I/O depends on the execution plan and repeated visits. Measure it.
+For 730 equally populated dates with no cutoff, eight recent dates cover about 1.1% of the rows. There are 23 daily dates and 699 historical dates. At 25 distinct historical dates per day, a fixed historical set needs 28 successful days to visit. At 20 it needs 35, so a 30-day target is infeasible at that rate.
+
+In the [growing-history test](../tests/test_planner.py), a new date enters history each day with a daily check due. This leaves 24 of 25 checks for the original historical dates. Visiting all 699 takes 30 days. These counts describe eligible dates. Measure actual source I/O separately.
 
 ### Recovery and evidence
 

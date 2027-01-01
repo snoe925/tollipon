@@ -1,6 +1,6 @@
 # 0003 — Python table policies and refresh timing
 
-**Owner direction accepted on 2027-01-01.** Implementation remains paused.
+**Owner direction accepted on 2027-01-01.** See the [roadmap](../roadmap.md#4-table-refresh-policies) for implementation status.
 [Planning issue #30](https://github.com/snoe925/tollipon/issues/30) tracks this documentation.
 
 ## Decision

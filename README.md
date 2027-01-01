@@ -19,6 +19,16 @@ Tollipon leaves destination-only rows in place. Direct edits to a replica can es
 
 See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoint contract](docs/source-checkpoints.md) and [agent roadmap](docs/roadmap.md).
 
+## Plan refreshes in Python
+
+Define a table's date tiers directly in Python. Run the [account history example](examples/account_history.py) to simulate which dates are due on a 730-day table, including a daily budget for older corrections.
+
+```sh
+uv run python examples/account_history.py
+```
+
+The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. Database-backed date refreshes are planned for T022.
+
 ## Development
 
 ### Prerequisites
@@ -89,7 +99,7 @@ That command starts a disposable SQL Server 2022 container with a pinned image d
 
 ### Planned work
 
-- [Python table policies](docs/table-policies.md) to revisit recent data within minutes, other dates daily and older history less often. The examples are proposals. JSON exchange is optional.
+- [Account history](docs/roadmap.md#4-table-refresh-policies) fixtures, durable coverage and selective database reads
 - [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
 - Later audit and range experiments
 
