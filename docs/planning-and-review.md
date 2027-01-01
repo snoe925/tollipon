@@ -129,6 +129,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [T011 PR #22](https://github.com/snoe925/tollipon/pull/22) head `10a52b22528cf26668c8a1fbb02db4179469bb44`: **approved**. Exact signed buckets, direct ordered binary aggregate, session-independent framing and stable snapshot regressions. [CI 53172776516](https://github.com/snoe925/tollipon/actions/runs/53172776516) passed. No independent local reruns. Grok authorized to merge these heads only. T012 waits for combined main CI.
 - [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) head `abed0f6b78d678765f7d95c714a830ca8a65d89e`: **changes required**. Partial provisioning ownership, immutable ID and decoys fixed, but readiness query errors after connect can bypass close/retry, and error sanitization retains raw frames/context. Requested simple safe error boundary and actual driver exception regression. No merge authorization.
 
-**Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
+### 2027-01-01 — T010 and T011 merged, T012 design ready
+
+- Verified #21 merged as `5ccc767793154c917b9145be2758f4b48fd28f0d` and #22 as `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`, exact approved heads. Combined [main CI run 53174492514](https://github.com/snoe925/tollipon/actions/runs/53174492514) pending.
+- Clarified T012 contract: explicit stable non-secret `source_id` in the scope, durable file-relative target identity, source and target schema checks, and acquire whole-run exclusive writer ownership before taking source snapshot. This prevents unsafe source-switch matches and concurrent old-snapshot writes; no destination hashing. Dispatch only after combined CI.
+
+**Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
