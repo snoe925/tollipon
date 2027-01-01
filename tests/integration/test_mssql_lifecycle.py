@@ -441,14 +441,14 @@ def test_cleanup_failure_preserves_original_error(
     fake.run_error = subprocess.CalledProcessError(
         1,
         ["docker", "run"],
-        output="",
-        stderr="port is already allocated",
+        output=f"start failed password={PASSWORD}",
+        stderr=f"port is already allocated MSSQL_SA_PASSWORD={PASSWORD}",
     )
     fake.remove_result = subprocess.CompletedProcess(
         args=["docker", "rm"],
         returncode=1,
         stdout="",
-        stderr="device or resource busy",
+        stderr=f"device or resource busy password={PASSWORD}",
     )
     _install(monkeypatch, fake)
 

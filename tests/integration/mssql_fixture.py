@@ -877,12 +877,7 @@ def mssql_container() -> Iterator[MssqlHandle]:
             replication=replication,
         )
     except Exception as exc:  # noqa: BLE001
-        public = _fresh_public_error(exc, *secrets_to_hide)
-        admin_password = ""
-        mutation_password = ""
-        replication_password = ""
-        secrets_to_hide = ("", "", "")
-        raise public from None
+        raise _fresh_public_error(exc, *secrets_to_hide) from None
     finally:
         primary = sys.exception()
         cleanup_errors: list[BaseException] = []
@@ -898,6 +893,14 @@ def mssql_container() -> Iterator[MssqlHandle]:
                 _remove_container(name, owner_token, *secrets_to_hide)
         except MssqlFixtureError as remove_exc:
             cleanup_errors.append(remove_exc)
+        sanitized_cleanup = [
+            _fresh_public_error(error, *secrets_to_hide) for error in cleanup_errors
+        ]
+        sanitized_primary = (
+            None
+            if primary is None
+            else _fresh_public_error(primary, *secrets_to_hide)
+        )
         conn = None
         label = ""
         password = ""
@@ -906,8 +909,8 @@ def mssql_container() -> Iterator[MssqlHandle]:
         replication_password = ""
         secrets_to_hide = ("", "", "")
         opened.clear()
-        if cleanup_errors:
-            _raise_with_cleanup(primary, cleanup_errors)
+        if sanitized_cleanup:
+            _raise_with_cleanup(sanitized_primary, sanitized_cleanup)
 
 
 @pytest.fixture
