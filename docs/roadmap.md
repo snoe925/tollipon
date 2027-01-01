@@ -1,6 +1,6 @@
 # One-way replication roadmap
 
-**Implementation paused (2027-01-01).** T013 and T004 have merged at their independently approved heads. [Combined main CI](https://github.com/snoe925/tollipon/actions/runs/53188847642) is green. T014–T016 and the [table policy plan](#4-table-refresh-policies) remain on hold until the owner explicitly resumes. A task file or merged dependency alone never authorizes dispatch.
+**Policy work resumed (2027-01-01).** The owner authorized a combined implementation step for the [table policy plan](#4-table-refresh-policies). [Issue #34](https://github.com/snoe925/tollipon/issues/34) covers T018 and T019 together. T014–T016 and external agent dispatch remain on hold. A task file or merged dependency alone never authorizes dispatch.
 
 ## 1. Full-scan reference
 
@@ -52,7 +52,7 @@ Run real SQL Server 2019 compatibility acceptance after T004 before claiming 201
 
 ## 4. Table refresh policies
 
-**Planning only.** Start with [decision 0003](decisions/0003-refresh-policies.md) and the [Python example and timing contract](table-policies.md). [Issue #30](https://github.com/snoe925/tollipon/issues/30) tracks documentation. No implementation is assigned. T014–T016 keep their existing scope and dependencies.
+Start with [decision 0003](decisions/0003-refresh-policies.md) and the [Python example and timing contract](table-policies.md). The first batch delivers the policy API and in-memory planner. Database access and durable progress belong to later tasks.
 
 The owner wants recent corrections checked within minutes, older data daily and history on a longer interval. Prove this first on PostgreSQL to DuckDB with a composite account key. Let Python callers choose their policy directly. Keep JSON exchange optional.
 
@@ -70,4 +70,4 @@ The owner wants recent corrections checked within minutes, older data daily and 
 | [T025](../tasks/T025-modified-policy.md) | Modification time with tied values and overlap | T023 |
 | [T026](../tasks/T026-combined-discovery.md) | Combine signals under an explicit write policy | T024, T025 |
 
-**Suggested restart.** After owner authorization, open one implementation issue per approved task and follow the [claim process](task-format.md). Start with T018 on a Python-only host. T020 can proceed independently on a Docker host. T019 also needs no database. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.
+**Next steps.** T020 needs a Docker host. T021 can use file-backed DuckDB once T019 lands. Follow the [claim process](task-format.md) and keep logically related changes together for review and CI. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.
