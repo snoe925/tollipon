@@ -22,6 +22,13 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from tests.integration.mssql_fixture import (
+    mssql_admin,
+    mssql_handle,
+    mssql_mutation,
+    mssql_replication,
+)
+
 IMAGE = "postgres:17-bookworm"
 CONTAINER_PREFIX = "tollipon-pg-"
 STARTUP_DEADLINE_SECONDS = 60.0
@@ -385,3 +392,12 @@ def pg_handle() -> Iterator[PostgresHandle]:
 def pg_source(pg_handle: PostgresHandle) -> Iterator[psycopg.Connection]:
     """Yield a fresh connection to a unique disposable PostgreSQL 17 container."""
     yield pg_handle.connection
+
+
+# Re-export optional SQL Server fixtures for integration tests.
+__all__ = [
+    "mssql_admin",
+    "mssql_handle",
+    "mssql_mutation",
+    "mssql_replication",
+]

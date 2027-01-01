@@ -2,7 +2,7 @@
 
 Tollipon is a project for one-way database migration and replication. The source owns the data. Each downstream replica keeps its own progress.
 
-**Status** — The demonstrated path is a full scan from PostgreSQL to DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL, copies the [worked example](docs/user-sync.md) rows, and checks recovery, isolation, drift and value boundaries. Saved source hashes ([T010](tasks/T010-checkpoint-store.md)/[T011](tasks/T011-postgres-ranges.md)) and the SQL Server 2022 fixture with pymssql ([T017](tasks/T017-mssql-fixture.md), [SQL Server plan](docs/sqlserver.md)) are planned work.
+**Status** — The demonstrated path is a full scan from PostgreSQL to DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL, copies the [worked example](docs/user-sync.md) rows, and checks recovery, isolation, drift and value boundaries. An optional SQL Server 2022 Developer fixture with pymssql is available behind `--run-mssql`. Saved source hashes ([T010](tasks/T010-checkpoint-store.md)/[T011](tasks/T011-postgres-ranges.md)) remain planned work.
 
 ## How incremental replication will work
 
@@ -75,11 +75,23 @@ A fast subset that does not start PostgreSQL still runs without Docker:
 uv run python -m pytest -m "not integration"
 ```
 
+### Optional SQL Server fixture
+
+The default command does not install pymssql, accept the SQL Server license, or start SQL Server. Optional tests are deselected unless `--run-mssql` is passed. Real SQL Server tests are also marked `integration`, so `uv run python -m pytest -m "not integration"` never starts SQL Server.
+
+On native Linux x86-64 with Docker, after accepting the SQL Server Developer EULA:
+
+```sh
+ACCEPT_EULA=Y uv run --extra mssql python -m pytest --run-mssql
+```
+
+That command starts a disposable SQL Server 2022 container with a pinned image digest, waits with pymssql `SELECT 1`, and checks Unicode `NVARCHAR`, `BIT`/`BIGINT` driver values, and a SELECT-only replication login. See [T017](tasks/T017-mssql-fixture.md) and the [SQL Server plan](docs/sqlserver.md).
+
 ### Planned work
 
 - [T010](tasks/T010-checkpoint-store.md) and [T011](tasks/T011-postgres-ranges.md): saved source hashes and PostgreSQL range summaries
-- [T017](tasks/T017-mssql-fixture.md): optional SQL Server 2022 Developer fixture with pymssql, as described in the [SQL Server plan](docs/sqlserver.md)
-- Later SQL Server full scan, SQL Server range summaries, audit and range experiments
+- [T004](tasks/T004-sqlserver.md): SQL Server to PostgreSQL full scan
+- Later SQL Server range summaries, audit and range experiments
 
 ## The name
 

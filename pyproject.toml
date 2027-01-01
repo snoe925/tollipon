@@ -18,6 +18,11 @@ dependencies = [
     "psycopg[binary]",
 ]
 
+[project.optional-dependencies]
+mssql = [
+    "pymssql",
+]
+
 [project.scripts]
 tollipon = "tollipon.cli:main"
 
@@ -39,4 +44,5 @@ src = ["src", "tests"]
 testpaths = ["tests"]
 markers = [
     "integration: tests that need Docker PostgreSQL",
+    "mssql: opt-in tests that need Docker SQL Server 2022 and pymssql",
 ]
