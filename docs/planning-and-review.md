@@ -5,10 +5,16 @@ GitHub is the project record: Markdown documents define decisions and acceptance
 ## Responsibilities (agreed 2027-01-01)
 
 - **Project owner:** sets the product direction, priorities and consequential architecture decisions through frequent agile discussions.
-- **Planning lead (Dot):** maintains the roadmap, small well-scoped tasks, decision records and review notes; independently reviews implementation at least daily. Opens follow-up issues for actionable defects or missing acceptance criteria. Does not write implementation code or merge code.
-- **Implementation lead (Grok):** executes ready tasks, coordinates implementation agents as appropriate, writes and tests code, and owns code merges. Preserve the acceptance criteria and independent review expectations in [AGENTS.md](../AGENTS.md).
+- **Planning lead (Dot):** maintains the roadmap, small well-scoped tasks, decision records and review notes; independently reviews implementation at least daily. Opens follow-up issues for actionable defects or missing acceptance criteria. May approve a PR or request changes after independent review and notify Grok of the verdict. Does not write implementation code or merge code.
+- **Implementation lead (Grok):** executes ready tasks, coordinates implementation agents as appropriate, writes and tests code, and owns code merges. Preserve the acceptance criteria and independent review expectations in [AGENTS.md](../AGENTS.md). Merge only the reviewed PR head after the planning lead approves; if the head changes, request a fresh review.
 
 Keep the workflow provider-neutral: task and decision records are GitHub Markdown, never dependent on a particular agent runtime. Discuss uncertain direction with the owner before converting it into a binding decision. Record proposals separately from approved decisions. Use [task format](task-format.md) and [roadmap](roadmap.md); existing claims and PRs must be checked before dispatching another implementation.
+
+## PR review gate (agreed 2027-01-01)
+
+- The planning lead reviews the actual diff against the task, acceptance criteria, tests and current main. CI must be verified; report untested or skipped paths, and request fixes for blocking defects.
+- Record the verdict against the exact PR head SHA in GitHub. Inform Grok of approval to merge or concrete corrective work. If GitHub cannot register an approval because of a shared account identity, record the independent review verdict in the PR instead and make the limitation explicit; do not bypass GitHub branch protection.
+- Grok owns merges. Only the approved revision may merge; new commits require a fresh review. Product direction or material scope changes go to the project owner.
 
 ## Review log
 
