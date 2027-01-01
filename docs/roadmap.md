@@ -21,6 +21,8 @@ Dispatch T001 and T002 first. Prioritize T003 as soon as both land. Run T008 alo
 
 ## 2. Saved source hashes
 
+**Progress 2027-01-01:** T010, T011 and [T012](https://github.com/snoe925/tollipon/pull/25) merged and [combined main CI](https://github.com/snoe925/tollipon/actions/runs/53181475473) green. [T013 recovery](https://github.com/snoe925/tollipon/issues/26) dispatched; milestone awaits interruption/restart acceptance.
+
 Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint contract](source-checkpoints.md). T010 and T011 can run in parallel. T012 must commit data and progress together from its first implementation. T013 proves recovery under failure.
 
 | Task | Deliverable | Requires |
@@ -31,6 +33,8 @@ Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint con
 | [T013](../tasks/T013-checkpoint-recovery.md) | Interrupted apply and restart | T012 |
 
 ## 3. Second source, independent audit and performance
+
+**Progress 2027-01-01:** [T017](https://github.com/snoe925/tollipon/pull/23) merged on verified main; actual opt-in SQL Server 2022 Developer/pymssql Linux x86-64 test evidence is in the PR. [T004 full scan](https://github.com/snoe925/tollipon/issues/27) dispatched alongside T013.
 
 The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, with its fixture and driver smoke test before full-scan replication. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
 
