@@ -18,6 +18,7 @@ pytestmark = pytest.mark.integration
 
 SMOKE_RECORD_ENV = "TOLLIPON_PG_SMOKE_RECORD"
 SMOKE_HOLD_ENV = "TOLLIPON_PG_SMOKE_HOLD"
+PAUSE_BEFORE_RECORD_ENV = "TOLLIPON_PG_PAUSE_BEFORE_RECORD"
 SMOKE_HOLD_SECONDS = 60.0
 
 
@@ -151,6 +152,19 @@ def test_pg_source_select_1_and_cleanup(
 
     cleanup_record["container"] = container_name
     cleanup_record["volumes"] = _container_volume_names(container_name)
+
+    pause_path = os.environ.get(PAUSE_BEFORE_RECORD_ENV)
+    if pause_path:
+        deadline = time.monotonic() + SMOKE_HOLD_SECONDS
+        pause = Path(pause_path)
+        while time.monotonic() < deadline:
+            if pause.exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(
+                f"timed out waiting for pre-record pause release at {pause_path}"
+            )
 
     record_path = os.environ.get(SMOKE_RECORD_ENV)
     if record_path:

@@ -12,7 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.integration.conftest import CONTAINER_PREFIX, IMAGE, TEST_PASSWORD_ENV
+from tests.integration.conftest import (
+    CONTAINER_PREFIX,
+    IMAGE,
+    TEST_CONTAINER_NAME_ENV,
+    TEST_PASSWORD_ENV,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -25,6 +30,7 @@ PROBE_ENV = "TOLLIPON_T008_PROBE"
 PROBE_RECORD_ENV = "TOLLIPON_T008_PROBE_RECORD"
 SMOKE_RECORD_ENV = "TOLLIPON_PG_SMOKE_RECORD"
 SMOKE_HOLD_ENV = "TOLLIPON_PG_SMOKE_HOLD"
+PAUSE_BEFORE_RECORD_ENV = "TOLLIPON_PG_PAUSE_BEFORE_RECORD"
 PASSWORD_SENTINEL = "t008-isolation-sentinel-password"
 READY_TIMEOUT_SECONDS = 90.0
 EXIT_TIMEOUT_SECONDS = 60.0
@@ -80,6 +86,21 @@ def _remove_owned_container(name: str) -> None:
     raise AssertionError(f"failed to remove owned container {name}: {detail}")
 
 
+def _cleanup_owned_containers(names: list[str]) -> None:
+    errors: list[str] = []
+    for name in names:
+        try:
+            _remove_owned_container(name)
+        except AssertionError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise AssertionError("; ".join(errors))
+
+
+def _reserve_container_name() -> str:
+    return f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+
+
 def _read_record(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
@@ -92,31 +113,29 @@ def _read_record(path: Path) -> dict[str, object] | None:
     return payload
 
 
-def _terminate_and_reap(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _reap_child(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None:
+        return
     if proc.poll() is None:
         proc.terminate()
         try:
-            return proc.communicate(timeout=10)
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
-    return proc.communicate(timeout=10)
+            proc.wait(timeout=10)
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
 
 
-def _cleanup_recorded_containers(records: list[Path]) -> None:
-    errors: list[str] = []
-    for record in records:
-        payload = _read_record(record)
-        if payload is None:
-            continue
-        name = payload.get("name")
-        if not isinstance(name, str) or not name.startswith(CONTAINER_PREFIX):
-            continue
-        try:
-            _remove_owned_container(name)
-        except AssertionError as exc:
-            errors.append(str(exc))
-    if errors:
-        raise AssertionError("; ".join(errors))
+def _wait_until_present(name: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _container_state(name) == "present":
+            return
+        time.sleep(POLL_INTERVAL_SECONDS)
+    raise AssertionError(f"timed out waiting for container {name} to start")
 
 
 def _run_pytest(
@@ -142,9 +161,9 @@ def _run_pytest(
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        stdout, stderr = _terminate_and_reap(proc)
+        _reap_child(proc)
         raise AssertionError(
-            f"pytest {node} timed out after {timeout:.0f}s\n{stdout}{stderr}"
+            f"pytest {node} timed out after {timeout:.0f}s"
         ) from None
     return subprocess.CompletedProcess(
         args=command,
@@ -155,6 +174,9 @@ def _run_pytest(
 
 
 def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
+    name_a = _reserve_container_name()
+    name_b = _reserve_container_name()
+    owned = [name_a, name_b]
     record_a = tmp_path / "smoke-a.json"
     record_b = tmp_path / "smoke-b.json"
     hold_a = tmp_path / "smoke-a.release"
@@ -165,25 +187,29 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
     env_b[SMOKE_RECORD_ENV] = str(record_b)
     env_a[SMOKE_HOLD_ENV] = str(hold_a)
     env_b[SMOKE_HOLD_ENV] = str(hold_b)
+    env_a[TEST_CONTAINER_NAME_ENV] = name_a
+    env_b[TEST_CONTAINER_NAME_ENV] = name_b
     command = [sys.executable, "-m", "pytest", SMOKE_NODE, "-q"]
-    proc_a = subprocess.Popen(
-        command,
-        cwd=REPO_ROOT,
-        env=env_a,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    proc_b = subprocess.Popen(
-        command,
-        cwd=REPO_ROOT,
-        env=env_b,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    proc_a: subprocess.Popen[str] | None = None
+    proc_b: subprocess.Popen[str] | None = None
     released = False
     try:
+        proc_a = subprocess.Popen(
+            command,
+            cwd=REPO_ROOT,
+            env=env_a,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc_b = subprocess.Popen(
+            command,
+            cwd=REPO_ROOT,
+            env=env_b,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         payload_a: dict[str, object] | None = None
         payload_b: dict[str, object] | None = None
@@ -197,16 +223,13 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
                 )
             payload_a = _read_record(record_a)
             payload_b = _read_record(record_b)
-            if payload_a is not None and payload_b is not None:
-                name_a = payload_a.get("name")
-                name_b = payload_b.get("name")
-                if (
-                    isinstance(name_a, str)
-                    and isinstance(name_b, str)
-                    and _container_state(name_a) == "present"
-                    and _container_state(name_b) == "present"
-                ):
-                    break
+            if (
+                payload_a is not None
+                and payload_b is not None
+                and _container_state(name_a) == "present"
+                and _container_state(name_b) == "present"
+            ):
+                break
             time.sleep(POLL_INTERVAL_SECONDS)
         else:
             raise AssertionError(
@@ -214,15 +237,12 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
             )
 
         assert payload_a is not None and payload_b is not None
-        name_a = payload_a["name"]
-        name_b = payload_b["name"]
+        assert payload_a["name"] == name_a
+        assert payload_b["name"] == name_b
         port_a = payload_a["port"]
         port_b = payload_b["port"]
-        assert isinstance(name_a, str) and isinstance(name_b, str)
         assert name_a != name_b
         assert port_a != port_b
-        assert name_a.startswith(CONTAINER_PREFIX)
-        assert name_b.startswith(CONTAINER_PREFIX)
         assert _container_state(name_a) == "present"
         assert _container_state(name_b) == "present"
 
@@ -240,10 +260,42 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
         if not released:
             hold_a.write_text("release", encoding="utf-8")
             hold_b.write_text("release", encoding="utf-8")
-        if proc_a.poll() is None or proc_b.poll() is None:
-            _terminate_and_reap(proc_a)
-            _terminate_and_reap(proc_b)
-        _cleanup_recorded_containers([record_a, record_b])
+        _reap_child(proc_a)
+        _reap_child(proc_b)
+        _cleanup_owned_containers(owned)
+
+
+def test_timeout_after_docker_start_before_record_cleans_owned_container(
+    tmp_path: Path,
+) -> None:
+    owned = _reserve_container_name()
+    record = tmp_path / "smoke-timeout.json"
+    pause = tmp_path / "smoke-timeout.pause"
+    env = os.environ.copy()
+    env[TEST_CONTAINER_NAME_ENV] = owned
+    env[SMOKE_RECORD_ENV] = str(record)
+    env[PAUSE_BEFORE_RECORD_ENV] = str(pause)
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pytest", SMOKE_NODE, "-q"],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _wait_until_present(owned, READY_TIMEOUT_SECONDS)
+        assert not record.exists()
+        _reap_child(proc)
+        proc = None
+        assert not record.exists()
+        _cleanup_owned_containers([owned])
+        assert _container_state(owned) == "absent"
+    finally:
+        pause.write_text("release", encoding="utf-8")
+        _reap_child(proc)
+        _cleanup_owned_containers([owned])
 
 
 def _start_decoy(name: str) -> None:
@@ -277,8 +329,8 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
     tmp_path: Path,
 ) -> None:
     decoy = f"{CONTAINER_PREFIX}decoy-{uuid.uuid4().hex}"
+    owned = _reserve_container_name()
     record = tmp_path / "probe.json"
-    owned: str | None = None
     try:
         _start_decoy(decoy)
         result = _run_pytest(
@@ -287,14 +339,14 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
                 PROBE_ENV: "fail",
                 PROBE_RECORD_ENV: str(record),
                 TEST_PASSWORD_ENV: PASSWORD_SENTINEL,
+                TEST_CONTAINER_NAME_ENV: owned,
             },
         )
         output = result.stdout + result.stderr
         assert result.returncode != 0, output
         payload = json.loads(record.read_text(encoding="utf-8"))
-        owned = payload["name"]
+        assert payload["name"] == owned
         assert "password" not in payload
-        assert isinstance(owned, str)
         assert owned != decoy
         assert _container_state(owned) == "absent", output
         assert _container_state(decoy) == "present"
@@ -307,14 +359,12 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
         ]
         assert leftover_files == []
     finally:
-        _remove_owned_container(decoy)
-        if owned is not None:
-            _remove_owned_container(owned)
+        _cleanup_owned_containers([decoy, owned])
 
 
 def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
+    owned = _reserve_container_name()
     record = tmp_path / "probe-creds.json"
-    owned: str | None = None
     try:
         result = _run_pytest(
             PROBE_NODE,
@@ -322,16 +372,16 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
                 PROBE_ENV: "fail",
                 PROBE_RECORD_ENV: str(record),
                 TEST_PASSWORD_ENV: PASSWORD_SENTINEL,
+                TEST_CONTAINER_NAME_ENV: owned,
             },
             extra_args=["-l"],
         )
         output = result.stdout + result.stderr
         payload = json.loads(record.read_text(encoding="utf-8"))
-        owned = payload["name"]
+        assert payload["name"] == owned
         assert "password" not in payload
         assert result.returncode != 0, output
         assert PASSWORD_SENTINEL not in output
-        assert isinstance(owned, str) and owned
         assert _container_state(owned) == "absent"
         leftover_files = [
             path
@@ -340,8 +390,7 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
         ]
         assert leftover_files == []
     finally:
-        if owned is not None:
-            _remove_owned_container(owned)
+        _cleanup_owned_containers([owned])
 
 
 @pytest.mark.skipif(
@@ -350,6 +399,9 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
 )
 def test_probe_pg_source_then_fail(pg_handle, pg_source) -> None:
     assert pg_source.info.password == os.environ[TEST_PASSWORD_ENV]
+    reserved = os.environ.get(TEST_CONTAINER_NAME_ENV)
+    if reserved:
+        assert pg_handle.name == reserved
     record_path = os.environ[PROBE_RECORD_ENV]
     Path(record_path).write_text(
         json.dumps({"name": pg_handle.name, "port": pg_handle.port}),

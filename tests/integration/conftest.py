@@ -31,6 +31,9 @@ PG_CONTAINER_PORT = "5432"
 # Test-only override so isolation probes can use a known sentinel without
 # persisting the random fixture password. Unset in normal runs.
 TEST_PASSWORD_ENV = "TOLLIPON_PG_TEST_PASSWORD"
+# Test-only reserved name so isolation parents can clean up before a child
+# writes its ready/record file. Unset in normal runs.
+TEST_CONTAINER_NAME_ENV = "TOLLIPON_PG_CONTAINER_NAME"
 
 
 class PostgresFixtureError(RuntimeError):
@@ -279,7 +282,15 @@ def _raise_with_cleanup(
 @contextmanager
 def postgres_container() -> Iterator[PostgresHandle]:
     """Start one uniquely named container and always attempt owned cleanup."""
-    name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+    reserved_name = os.environ.get(TEST_CONTAINER_NAME_ENV)
+    if reserved_name:
+        if not reserved_name.startswith(CONTAINER_PREFIX):
+            raise PostgresFixtureError(
+                "Reserved PostgreSQL container name must use the fixture prefix."
+            )
+        name = reserved_name
+    else:
+        name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
     password = os.environ.get(TEST_PASSWORD_ENV) or secrets.token_urlsafe(24)
     conn: psycopg.Connection | None = None
     try:
