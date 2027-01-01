@@ -612,6 +612,42 @@ def test_incomplete_summary_enumeration_fails_closed(
         assert ranges == ()
 
 
+def test_fully_truncated_summaries_do_not_retire_seeded_checkpoints(
+    pg_source: psycopg.Connection,
+    tmp_path: Path,
+    dest_spy: _DestinationSpy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "replica.duckdb"
+    seed(pg_source)
+    _sync(pg_source, target)
+    before_rows = _reopen_target_rows(target)
+    before_state = _checkpoint_state(target)
+    dest_spy.payload_fetches.clear()
+    dest_spy.statements.clear()
+    dest_spy.arm_replay_guard()
+    real_fetchall = psycopg.Cursor.fetchall
+
+    def fetchall(self: psycopg.Cursor) -> list[object]:
+        rows = real_fetchall(self)
+        if rows and len(rows[0]) == 4:
+            return []
+        return rows
+
+    monkeypatch.setattr(psycopg.Cursor, "fetchall", fetchall)
+    with pytest.raises(IncompleteSummaryError, match="incomplete"):
+        _sync(pg_source, target)
+    monkeypatch.undo()
+    _assert_idle(pg_source)
+    assert dest_spy.payload_fetches == []
+    assert dest_spy.user_upserts() == []
+    assert _checkpoint_state(target) == before_state
+    assert _reopen_target_rows(target) == before_rows
+    dest_spy.replay_guard = False
+    replay = _sync(pg_source, target)
+    assert replay == RangeSyncResult(3, 0, 0, 0)
+
+
 def test_source_id_change_rebootstraps_and_does_not_reuse_stale_progress(
     pg_source: psycopg.Connection,
     tmp_path: Path,

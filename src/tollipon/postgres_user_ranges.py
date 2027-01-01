@@ -171,7 +171,8 @@ def _summary_complete_sql() -> str:
     return (
         "SELECT completed.range_id, completed.source_sha256, "
         "completed.source_count, count(*) OVER () AS populated_range_count "
-        f"FROM ({SUMMARY_SQL}) AS completed"
+        f"FROM ({SUMMARY_SQL}) AS completed "
+        "ORDER BY completed.range_id"
     )
 
 
@@ -288,6 +289,12 @@ class PostgresUserRangeReader:
         with self._source.cursor() as cur:
             cur.execute(_summary_complete_sql())
             fetched = cur.fetchall()
+            result_count = cur.rowcount
+        if type(result_count) is not int or result_count != len(fetched):
+            raise RuntimeError(
+                "summary enumeration is incomplete: "
+                f"cursor rowcount {result_count!r} != fetched {len(fetched)}"
+            )
         if not fetched:
             return ()
         expected = fetched[0][3]
