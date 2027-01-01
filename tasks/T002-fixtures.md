@@ -1,13 +1,17 @@
 ---
 id: T002
 depends_on: []
-capabilities: [git]
+capabilities: [uv]
 complexity: low
 risk: low
 ---
 
-# T002 fixtures
+# Independent expected rows
 
-Read [the architecture](../docs/architecture.md) and [roadmap](../docs/roadmap.md).
+Read the [test specification](../docs/user-sync.md) and [API contract](../docs/architecture.md).
 
-Add portable JSON fixtures and expected ordered rows under tests/fixtures. Use integer strings for IDs to preserve extrema. Include negative, zero and signed 64-bit boundary keys, NULL, empty text, trailing spaces and Unicode. Supply initial, unchanged, one-insert plus one-update, and destination-only cases. Validate JSON syntax, unique numeric keys and expected change counts.
+Own tests/integration/user_cases.py and tests/integration/test_user_cases.py. Define SEED, AFTER_CHANGE and NEW_USER as typed tuples or collections of tuples per the spec. Provide seed(conn) and mutate(conn) using bound parameters and explicit commits. Keep imports independent of production and database drivers.
+
+## Acceptance
+
+Test literal expected order, counts, distinct NULL and empty string, and preservation of the large integer. Validate without Docker. Use package markers for unambiguous test helper imports.

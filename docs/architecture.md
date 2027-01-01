@@ -1,9 +1,28 @@
-# Proposed POC architecture
+# Replication architecture
 
-A source adapter reads a stable table ordered by integer primary key. A destination adapter reads the same logical projection. A comparator emits inserts, updates and destination-only keys. A writer applies inserts and updates in a transaction. The verifier reopens the destination and independently compares ordered values.
+The [one-way decision](decisions/0001-one-way-replication.md) applies to every stage. The source connection is read-only during replication. All replica data and checkpoint writes go to the destination. Test fixtures own setup and source mutations.
 
-Start with signed 64-bit id and nullable Unicode text payload. Preserve whitespace, case, empty strings and NULL. Restrict fixtures to Unicode scalar values excluding NUL. Compare text exactly. Report destination-only keys as drift and leave them untouched. An exact match requires zero drift.
+## First milestone — exact full scan
 
-Use a full scan as a measurable baseline. Later compare range fingerprints against this oracle. Define canonical bytes and shared test vectors before introducing cross-engine hashing.
+Keep the [user acceptance test](user-sync.md) small. In `src/tollipon/users.py`, expose `sync_users(source, target)` and immutable `SyncResult(inserted, updated, unchanged, destination_only)` with integer counts. The caller owns the open psycopg connection. The function owns the DuckDB connection to a `pathlib.Path`.
 
-Docker Compose runs PostgreSQL and an optional SQL Server Developer service. Run DuckDB embedded in the test process with a unique file per run. Separate jobs by Compose project, ports, volumes and temporary directory. Assign SQL Server jobs to native x86-64 Linux hosts. Keep any host scheduler replaceable.
+For this baseline read both tables in numeric key order, compare complete typed tuples in memory and count destination-only keys. Create the target if absent. Use bound values to insert missing keys and update only changed rows. Preserve extras. Use one writer and one transaction for the entire table. Roll back and propagate errors. Close DuckDB on every path.
+
+Pytest manages a local Docker PostgreSQL instance and independently reopens the DuckDB file. Compare exact expected rows after every call. This path needs no metadata. Keep it available as a reference when the optimized path arrives.
+
+## Second milestone — saved source ranges
+
+Use a separate incremental entry point and result. The [checkpoint contract](source-checkpoints.md) defines the data flow and failure cases.
+
+| Component | Responsibility |
+|---|---|
+| Source reader | Provide a consistent view, ordered range summaries and rows for selected ranges. |
+| Planner | Match each summary to the destination's committed source checkpoint. Schedule new, changed and newly empty ranges. |
+| Destination writer | Apply one range and its checkpoint atomically. Serialize writers for the replica. |
+| Audit | On request, compare typed rows independently and report discrepancies without changing data or progress. |
+
+The incremental path may upsert every source row in a changed range. It does not scan the destination table for comparison or compute destination hashes. Report range and transfer counts. Exact drift counts require a separate audit.
+
+## Deployment
+
+Start with PostgreSQL to embedded DuckDB. Keep the checkpoint table in the same DuckDB file as the replica. Later use the same transaction boundary in PostgreSQL for a SQL Server source. Reserve Compose for the optional SQL Server developer environment.

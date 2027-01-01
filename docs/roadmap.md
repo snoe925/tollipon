@@ -1,9 +1,42 @@
-# POC roadmap
+# One-way replication roadmap
 
-1. Run [T001](../tasks/T001-postgres.md) and [T002](../tasks/T002-fixtures.md) independently.
-2. Run [T003](../tasks/T003-duckdb.md) after both merge. Record the baseline and repeat-run evidence.
-3. Run [T004](../tasks/T004-sqlserver.md) on a compatible Linux host. Reuse the fixtures.
-4. Introduce shared fingerprint vectors and measure performance against the baseline.
-5. Automate dispatch after two different runners have reproduced the checks.
+## 1. Full-scan reference
 
-Before dispatch, inspect the repository for existing conventions. Use the existing Python project and run `uv run ruff check` and `uv run pytest` as in CI. The watcher can start with a single dispatcher, one active claim per issue and manual recovery of expired claims.
+The first milestone is complete when `uv run python -m pytest` in a fresh clone exercises a real PostgreSQL to DuckDB sync and the recovery and isolation checks pass. Start with the [worked example](user-sync.md). The [implementation contract](architecture.md) fixes interfaces so tasks can proceed independently.
+
+| Task | Deliverable | Requires |
+|---|---|---|
+| [T001](../tasks/T001-postgres.md) | Docker lifecycle | None |
+| [T002](../tasks/T002-fixtures.md) | Independent expected rows | None |
+| [T003](../tasks/T003-duckdb.md) | First working replica | T001, T002 |
+| [T005](../tasks/T005-drift.md) | Drift and no-op writes | T003 |
+| [T006](../tasks/T006-values.md) | Value boundaries | T003 |
+| [T007](../tasks/T007-retry.md) | Rollback and retry | T003 |
+| [T008](../tasks/T008-isolation.md) | Docker failure paths | T001 |
+| [T009](../tasks/T009-ci.md) | Fresh clone release check | T005, T006, T007, T008 |
+
+Dispatch T001 and T002 first. Prioritize T003 as soon as both land. Run T008 alongside it. Split the three independent correctness checks across available hosts after T003. Record claims and results in issues per [task format](task-format.md). Only T009 closes this milestone.
+
+## 2. Saved source hashes
+
+Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint contract](source-checkpoints.md). T010 and T011 can run in parallel. T012 must commit data and progress together from its first implementation. T013 proves recovery under failure.
+
+| Task | Deliverable | Requires |
+|---|---|---|
+| [T010](../tasks/T010-checkpoint-store.md) | DuckDB checkpoint storage | T009 |
+| [T011](../tasks/T011-postgres-ranges.md) | PostgreSQL source summaries | T009 |
+| [T012](../tasks/T012-incremental-users.md) | Apply changed ranges atomically | T010, T011 |
+| [T013](../tasks/T013-checkpoint-recovery.md) | Interrupted apply and restart | T012 |
+
+## 3. Second source, independent audit and performance
+
+The optional SQL Server baseline can start after T009. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
+
+| Task | Deliverable | Requires |
+|---|---|---|
+| [T004](../tasks/T004-sqlserver.md) | SQL Server to PostgreSQL full scan | T009 |
+| [T014](../tasks/T014-sqlserver-ranges.md) | SQL Server source summaries | T004, T013 |
+| [T015](../tasks/T015-audit.md) | Optional read-only audit | T013 |
+| [T016](../tasks/T016-range-experiments.md) | Measure finer-grained discovery | T014, T015 |
+
+Consider adaptive ranges or per-row metadata only after measuring the fixed-range design. Automated dispatch can wait until two runners reproduce the suite.

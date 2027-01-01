@@ -1,13 +1,17 @@
 ---
 id: T001
 depends_on: []
-capabilities: [docker, compose]
-complexity: low
+capabilities: [uv, docker]
+complexity: medium
 risk: low
 ---
 
-# T001 postgres
+# Docker lifecycle
 
-Read [the architecture](../docs/architecture.md) and [roadmap](../docs/roadmap.md).
+Read the [test specification](../docs/user-sync.md) and [API contract](../docs/architecture.md).
 
-Add a PostgreSQL Compose service and a developer quickstart. Pin the image version, use local credentials outside Git and document readiness and teardown. Validate with docker compose config, start a fresh project, run SELECT 1, then remove its volumes. Repeat with a second project while the first is running and verify isolation.
+Own pyproject.toml, uv.lock, tests/integration/conftest.py and a smoke test. Add psycopg[binary] and duckdb to default dependencies. Lock for both CI versions. Expose function-scoped pg_source yielding a fresh psycopg connection. Use a unique container per test for isolation.
+
+## Acceptance
+
+Use subprocess argument lists, postgres:17-bookworm, a random transient password passed via environment, loopback ephemeral port (-p 127.0.0.1::5432), and docker port. Register cleanup by unique name before launch. Bound startup including pull, then poll SELECT 1 with a 60 second deadline. Report sanitized logs on failure. Close the connection and remove only this container and its volumes in finally. Verify SELECT 1 and cleanup on normal exit.

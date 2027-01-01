@@ -1,0 +1,64 @@
+# Saved source ranges
+
+This is the design for incremental replication after the [full-scan baseline](user-sync.md). Each destination tracks what it has applied. A checkpoint says nothing about later edits to the replica.
+
+## Identity and storage
+
+Keep one table, `tollipon.source_ranges`, inside the destination database alongside the replicated table. For DuckDB both live in the same file. A checkpoint row has these logical fields.
+
+| Field | Meaning |
+|---|---|
+| `job_id` | Stable identity of the source-to-replica binding, independent of credentials or host alias |
+| `source_table`, `target_table` | Qualified names for this mapping |
+| `scope_version` | Identity of the source instance, selected columns and types, filter, mapping, source encoding version and range scheme |
+| `range_id` | Signed integer bucket for the primary key |
+| `source_sha256` | 32 raw bytes computed by the source |
+| `source_count` | Number of source rows represented by the digest |
+
+Use a unique key on job, table pair and range ID. Store the scope version as a value and require an exact match for reuse. Keep a single active scope per job and table pair. On a binding or version change, invalidate the entire old set in one transaction before applying the new scope. A crash during rebootstrap must never reactivate old entries, even if the configuration changes back. Never key by table name alone.
+
+Bind each managed target table to one job at a time and serialize writers. Switching jobs must invalidate previous bindings for that target, even if an old job may return. If the table is absent, create it and clear any surviving checkpoints for it together. If progress is missing, bootstrap from the source. Explicitly invalidate progress after a separate target restore, truncation or replacement. Missing or incompatible state must never count as a match.
+
+## Range definition and hashing
+
+For the first signed BIGINT key use `range_id = floor(id / 10000)`. Use exact integer or decimal arithmetic. For example, -1 belongs to range -1 and 0 belongs to range 0. Derive inclusive bounds in a wider type and clip to BIGINT before binding a range predicate. Only enumerate populated ranges and previously saved IDs. The sparse test key must never cause a walk through the gaps. Use the same predicates for the summary and payload queries, including any job filter.
+
+Compute a summary **inside the source engine** for each populated range. Feed all projected columns, including the key, in fixed column order and numeric key order. Specify an unambiguous byte representation with null tags, lengths and row boundaries. Preserve trailing spaces, Unicode and empty strings. Avoid locale-dependent formatting. Version the encoding and test it with engine-specific vectors. No destination digest is needed.
+
+## One run
+
+1. Open one stable source snapshot for the summaries and subsequent payload reads. For PostgreSQL use a read-only repeatable-read transaction established before the first query. A source without a consistent view must use an explicitly quiescent input or fail. Do not combine a saved summary with rows fetched from a new snapshot.
+2. Obtain a complete set of source summaries and the saved metadata for the active scope. Fail on incomplete enumeration. Compare the union of range IDs.
+3. Apply the following rules in range order. For a populated range check the payload count and key bounds before committing. Bind values on write. Never update the source.
+
+| Current source | Saved checkpoint | Action |
+|---|---|---|
+| Populated | Same scope, count and digest | Skip without fetching payload, scanning replica rows or rewriting metadata |
+| Populated | Absent or different | Fetch the full source range, upsert its rows and replace its checkpoint in one destination transaction |
+| Absent from complete results | Previously populated | Report the emptied range and retire only its checkpoint in a transaction. Preserve all destination rows |
+
+4. On error, roll back the active destination transaction and stop. Earlier committed ranges remain valid. On retry take a fresh source snapshot and compare again. If commit acknowledgement was lost, read persisted progress before deciding what to repeat. A failed run can leave ranges at different source versions. There is no table-wide atomicity guarantee.
+
+A partial deletion changes the range summary. Upsert the surviving rows and preserve extras. An empty source is a valid complete result. A disconnected query is not. A source-only change after snapshot creation belongs to the next run.
+
+## Observable behavior
+
+Expose `sync_user_ranges(source, target, *, job_id)` separately from `sync_users`. Use a caller-owned idle source connection and a destination file path. Own the snapshot for this call and leave the source connection idle. Return counts for `ranges_skipped`, `ranges_applied`, `ranges_emptied` and `rows_fetched`. Count payload rows crossing into the client separately from summary rows. A skip cannot establish how many target rows are unchanged or extra.
+
+Reuse the [five user steps](user-sync.md) with a fresh destination. Independently reopen the file to check exact rows and checkpoint state. Instrument source fetches and destination writes, excluding the independent test queries.
+
+| Step | Payload ranges | Skipped | Applied | Emptied | Rows fetched | Target rows |
+|---|---|---:|---:|---:|---:|---:|
+| Seed | -1, 0, 900719925474 | 0 | 3 | 0 | 4 | 4 |
+| Replay | None | 3 | 0 | 0 | 0 | 4 |
+| Update -7 and insert 9 | -1, 0 | 1 | 2 | 0 | 4 | 5 |
+| Replay | None | 3 | 0 | 0 | 0 | 5 |
+| Remove 42 at source | 0 | 2 | 1 | 0 | 2 | 5 |
+
+Then remove -7 at the source. Expect two skips, one emptied range, zero payload rows and five target rows. Restore -7 and prove the missing range is fetched again.
+
+## Independent audit and recovery
+
+An optional read-only audit compares ordered typed rows by key. Report source-only, mismatched and destination-only keys. Never silently repair, update progress or propagate changes upstream. In tests, damage a destination value after a successful run. Normal replication skips the matching source range. Audit must find the mismatch. Explicitly invalidate that range and rerun to restore the source value. Extra rows remain until a separate operator decision.
+
+Run the baseline and incremental paths on separate test files. If any other writer changes a managed table, including a baseline replay, treat the affected checkpoints as invalid before relying on them again.
