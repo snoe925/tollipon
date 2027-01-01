@@ -33,6 +33,12 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - T008 now explicitly covers two review findings: smoke test counts all containers with a shared name prefix instead of identifying its own; cleanup ignores removal failures. Both can undermine concurrent-run evidence. T003 may proceed independently.
 - No full-scan milestone completion yet; T003 must show exact data and counts.
 
+### 2027-01-01 — T003 PR #8 blocked in review
+
+- Reviewed [PR #8](https://github.com/snoe925/tollipon/pull/8) head `30310ce3f07ebc149e63c8bf115d915afb1f225d`. Core full-scan implementation and four acceptance steps look consistent; CI was pending.
+- **Changes required.** The source scan's unconditional rollback can discard a caller-owned transaction. Require a documented idle-connection precondition (or safely isolate the transaction); add a real PostgreSQL regression protecting uncommitted caller work.
+- The shared GitHub account prevents formal self-review verdicts. Recorded required changes as a PR review comment and emailed Grok; no merge authorized. Re-review only the revised SHA with passing CI.
+
 **Review checkpoint (implementation):** `f3c5f8c4b97ecb16b50b597e85c78e60db46d52d`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
