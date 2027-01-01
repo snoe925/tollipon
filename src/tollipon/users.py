@@ -235,6 +235,10 @@ def sync_user_ranges(
     checkpoint in one destination transaction. Unchanged ranges are skipped
     without payload fetches, replica scans or metadata rewrites. Emptied
     ranges retire only checkpoint metadata and keep destination rows.
+    On error the active destination transaction is rolled back and the run
+    stops; earlier committed ranges remain valid. A retry takes a fresh
+    source snapshot and reads persisted progress, including after a lost
+    commit acknowledgement.
     """
     identity_job = _require_run_identity(job_id, "job_id")
     identity_source = _require_run_identity(source_id, "source_id")
@@ -603,7 +607,7 @@ def _prepare_destination(
             )
         conn.commit()
     except Exception:
-        conn.rollback()
+        _rollback_destination_transaction(conn)
         raise
 
 
@@ -751,7 +755,7 @@ def _commit_applied_range(
         replace_checkpoint(conn, checkpoint)
         conn.commit()
     except Exception:
-        conn.rollback()
+        _rollback_destination_transaction(conn)
         raise
 
 
@@ -763,5 +767,22 @@ def _retire_emptied_range(
         retire_range(conn, target_table=target_table, range_id=range_id)
         conn.commit()
     except Exception:
+        _rollback_destination_transaction(conn)
+        raise
+
+
+def _rollback_destination_transaction(conn: duckdb.DuckDBPyConnection) -> None:
+    """Undo an open destination transaction if one is still active.
+
+    DuckDB raises when rollback is requested after a successful commit. A
+    lost commit acknowledgement can surface as an error even though rows
+    and progress already persisted; durable state is then left intact so
+    the next run can read committed progress before deciding what to
+    repeat.
+    """
+    try:
         conn.rollback()
+    except duckdb.TransactionException as exc:
+        if "no transaction is active" in str(exc).lower():
+            return
         raise
