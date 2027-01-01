@@ -34,3 +34,6 @@ src = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: tests that need Docker PostgreSQL",
+]
