@@ -2,11 +2,11 @@
 
 Tollipon is a project for one-way database migration and replication. The source owns the data. Each downstream replica keeps its own progress.
 
-**Status** — The demonstrated path is a full scan from PostgreSQL to DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL, copies the [worked example](docs/user-sync.md) rows, and checks recovery, isolation, drift and value boundaries. An optional SQL Server 2022 Developer fixture with pymssql is available behind `--run-mssql`. Saved source hashes ([T010](tasks/T010-checkpoint-store.md)/[T011](tasks/T011-postgres-ranges.md)) remain planned work.
+**Status** — The fixed [user example](docs/user-sync.md) supports a full scan and incremental copying with saved PostgreSQL source hashes into DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL and checks replication, recovery, isolation and value boundaries. An optional SQL Server 2022 Developer to PostgreSQL full scan uses pymssql behind `--run-mssql`.
 
-## How incremental replication will work
+## How incremental replication works
 
-This path is planned. It is not implemented yet.
+Use separate DuckDB files for the full-scan and incremental examples. A baseline write into a managed replica can leave its saved progress stale.
 
 1. Ask the source database for a SHA-256 digest and row count for each primary-key range.
 2. Compare those summaries with the last source summaries applied to this replica.
@@ -15,7 +15,7 @@ This path is planned. It is not implemented yet.
 
 An unchanged run can still scan the source. It transfers summaries without transferring user rows or hashing the destination. A changed range can send some unchanged rows.
 
-Tollipon leaves destination-only rows in place. Independent verification can report drift, including edits made directly to a replica. Changes never flow back to the source.
+Tollipon leaves destination-only rows in place. Direct edits to a replica can escape source-only checks. An [independent audit](tasks/T015-audit.md) is planned. Changes never flow back to the source.
 
 See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoint contract](docs/source-checkpoints.md) and [agent roadmap](docs/roadmap.md).
 
@@ -89,6 +89,7 @@ That command starts a disposable SQL Server 2022 container with a pinned image d
 
 ### Planned work
 
+- [Python table policies](docs/table-policies.md) to revisit recent data within minutes, other dates daily and older history less often. The examples are proposals. JSON exchange is optional.
 - [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
 - Later audit and range experiments
 

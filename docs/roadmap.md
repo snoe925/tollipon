@@ -1,6 +1,6 @@
 # One-way replication roadmap
 
-**Implementation paused (2027-01-01):** T013 and T004 have merged at their independently approved heads; [combined main CI](https://github.com/snoe925/tollipon/actions/runs/53188847642) is green. No new work is authorized. T014, T015, T016 remain on hold until the owner explicitly resumes.
+**Implementation paused (2027-01-01).** T013 and T004 have merged at their independently approved heads. [Combined main CI](https://github.com/snoe925/tollipon/actions/runs/53188847642) is green. T014–T016 and the [table policy plan](#4-table-refresh-policies) remain on hold until the owner explicitly resumes. A task file or merged dependency alone never authorizes dispatch.
 
 ## 1. Full-scan reference
 
@@ -49,3 +49,23 @@ The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, w
 | [T016](../tasks/T016-range-experiments.md) | Measure finer-grained discovery | T014, T015 |
 
 Run real SQL Server 2019 compatibility acceptance after T004 before claiming 2019 support. Consider adaptive ranges or per-row metadata only after measuring the fixed-range design. Automated dispatch can wait until two runners reproduce the suite.
+
+## 4. Table refresh policies
+
+**Planning only.** Start with [decision 0003](decisions/0003-refresh-policies.md) and the [Python example and timing contract](table-policies.md). [Issue #30](https://github.com/snoe925/tollipon/issues/30) tracks documentation. No implementation is assigned. T014–T016 keep their existing scope and dependencies.
+
+The owner wants recent corrections checked within minutes, older data daily and history on a longer interval. Prove this first on PostgreSQL to DuckDB with a composite account key. Let Python callers choose their policy directly. Keep JSON exchange optional.
+
+| Task | Deliverable | Requires |
+|---|---|---|
+| [T018](../tasks/T018-python-policies.md) | Native Python policy objects and optional JSON exchange | None |
+| [T019](../tasks/T019-refresh-planner.md) | Deterministic due dates, catch-up and budgets | T018 |
+| [T020](../tasks/T020-account-history-fixture.md) | Independent data, expected rows and cost controls | T013 |
+| [T021](../tasks/T021-selective-coverage.md) | Durable date coverage and safe restart | T013, T019 |
+| [T022](../tasks/T022-date-refresh.md) | Read-only preview and real selective refresh | T020, T021 |
+| [T023](../tasks/T023-freshness-evidence.md) | Recovery evidence and comparative measurements | T022 |
+| [T024](../tasks/T024-insert-policy.md) | Insert-only tables and ID overlap | T023 |
+| [T025](../tasks/T025-modified-policy.md) | Modification time with tied values and overlap | T023 |
+| [T026](../tasks/T026-combined-discovery.md) | Combine signals under an explicit write policy | T024, T025 |
+
+**Suggested restart.** After owner authorization, open one implementation issue per approved task and follow the [claim process](task-format.md). Start with T018 on a Python-only host. T020 can proceed independently on a Docker host. T019 also needs no database. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.

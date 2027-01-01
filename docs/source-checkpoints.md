@@ -2,6 +2,8 @@
 
 This is the design for incremental replication after the [full-scan baseline](user-sync.md). Each destination tracks what it has applied. A checkpoint says nothing about later edits to the replica.
 
+**Scope of enumeration.** The current algorithm below requires complete enumeration for the active binding. The [proposed table policies](table-policies.md) select a subset before enumeration. Do not feed a filtered response into whole-table retirement. Only an explicitly examined and confirmed empty unit may retire its saved digest. Leave unvisited and failed units pending with their prior state.
+
 ## Identity and storage
 
 Keep the metadata inside the destination database alongside the replicated table. For DuckDB all three live in the same file: the replica table, `tollipon.source_ranges` and a small `tollipon.target_bindings` registry. The registry persists the single active job and scope even when there are zero populated ranges. A checkpoint row has these logical fields.
