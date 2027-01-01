@@ -56,9 +56,11 @@ Run real SQL Server 2019 compatibility acceptance after T004 before claiming 201
 
 The owner wants recent corrections checked within minutes, older data daily and history on a longer interval. Prove this first on PostgreSQL to DuckDB with a composite account key. Let Python callers choose their policy directly. Keep JSON exchange optional.
 
+[Issue #32](https://github.com/snoe925/tollipon/issues/32) proposes an [inclusive history start](table-policies.md#limited-test-replicas) for test copies. T018–T023 cover both the default full seed and the limited alternative. Refresh intervals remain independent of this choice.
+
 | Task | Deliverable | Requires |
 |---|---|---|
-| [T018](../tasks/T018-python-policies.md) | Native Python policy objects and optional JSON exchange | None |
+| [T018](../tasks/T018-python-policies.md) | Native Python policy objects, optional history start and JSON exchange | None |
 | [T019](../tasks/T019-refresh-planner.md) | Deterministic due dates, catch-up and budgets | T018 |
 | [T020](../tasks/T020-account-history-fixture.md) | Independent data, expected rows and cost controls | T013 |
 | [T021](../tasks/T021-selective-coverage.md) | Durable date coverage and safe restart | T013, T019 |

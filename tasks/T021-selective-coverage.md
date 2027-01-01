@@ -16,6 +16,7 @@ Read the [checkpoint contract](../docs/source-checkpoints.md). Extend destinatio
 
 ## Acceptance
 
+- Persist a limited binding even with no eligible rows. Reopen and verify that no earlier date is marked checked or empty. Require explicit rebootstrap to widen, narrow or remove the start. Preserve existing rows on narrowing.
 - Commit a unit's data, source summary, check time and applicable quota together. Store an examined empty date without a live digest. Never retire unvisited dates or partial units. Preserve extra rows.
 - Reopen after rollback, interrupt mid-window and simulate commit success followed by a lost acknowledgment. Verify persisted rows, remaining dates and quota independently. Never advance a window past uncommitted work.
 - Preserve writer ownership, scope isolation and existing recovery behavior. Reject incompatible policy reuse until explicit rebootstrap. Protect managed files against baseline writes that could leave stale progress.
