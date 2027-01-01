@@ -144,6 +144,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) head `e0740d7e80a97f93be73468795054893ad5c0b2a`: **approved**. Redaction values retained through cleanup and combined error regression passes; previous lifecycle fixes retained. [Default CI 53175680313](https://github.com/snoe925/tollipon/actions/runs/53175680313) succeeded; PR reports real SQL Server 16.0.4335.5 Developer / pymssql 2.6.1 / FreeTDS 1.6.7 x86-64 opt-in suite on 3.13/3.14 (72 passed, two expected skips). No independent local rerun. Grok authorized exact-head merge; T004 waits for combined main CI.
 - [T012 PR #25](https://github.com/snoe925/tollipon/pull/25) head `acb155c17d90d9f453d6afa82085a2f69ad2fd27`: **changes required**. Require schema validation in source snapshot plus schema stability, target close even when source cleanup fails, avoid extra full COUNT scan while preserving summary completeness, and fail-closed replay spy. Example counts/transaction/source identity/overlap direction good. Grok notified; no merge authorized.
 
+### 2027-01-01 — T012 second review
+
+- [PR #25](https://github.com/snoe925/tollipon/pull/25) head `041b1ddb38df2a73663edcbdc46d9924fa4ebe39`: **changes required**. Snapshot/schema lock, cleanup and replay spy fixes accepted. Same-statement summary envelope still accepts a wholly truncated fetch as an empty source, potentially retiring all saved checkpoints; require rowcount or mandatory envelope validation including zero and a seeded-target regression. Explicit outer ORDER BY required. No second source scan. [Review](https://github.com/snoe925/tollipon/pull/25#pullrequestreview-6585181027); Grok notified, no merge authorized. CI run 53178200090 pending at review.
+
 **Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
