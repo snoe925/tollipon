@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from tests.integration.conftest import CONTAINER_PREFIX, PostgresHandle
 pytestmark = pytest.mark.integration
 
 SMOKE_RECORD_ENV = "TOLLIPON_PG_SMOKE_RECORD"
+SMOKE_HOLD_ENV = "TOLLIPON_PG_SMOKE_HOLD"
+SMOKE_HOLD_SECONDS = 60.0
 
 
 def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -24,6 +27,32 @@ def _docker(args: list[str]) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+    )
+
+
+def _combined_output(result: subprocess.CompletedProcess[str]) -> str:
+    return f"{result.stdout or ''}{result.stderr or ''}"
+
+
+def _is_not_found(detail: str) -> bool:
+    lowered = detail.lower()
+    return (
+        "no such object" in lowered
+        or "no such container" in lowered
+        or "no such volume" in lowered
+    )
+
+
+def _assert_inspect_absent(
+    kind: str, name: str, result: subprocess.CompletedProcess[str]
+) -> None:
+    if result.returncode == 0:
+        raise AssertionError(f"{kind} {name} still present after fixture teardown")
+    detail = _combined_output(result)
+    if _is_not_found(detail):
+        return
+    raise AssertionError(
+        f"docker inspect for {kind} {name} failed without proving absence: {detail}"
     )
 
 
@@ -81,9 +110,7 @@ def cleanup_record() -> Iterator[dict[str, object]]:
     if not isinstance(container_name, str):
         return
     inspect = _docker(["inspect", container_name])
-    assert inspect.returncode != 0, (
-        f"container {container_name} still present after fixture teardown"
-    )
+    _assert_inspect_absent("container", container_name, inspect)
     leftover = _fixture_containers()
     assert container_name not in leftover
     if isinstance(volume_names, list):
@@ -91,9 +118,7 @@ def cleanup_record() -> Iterator[dict[str, object]]:
             if not isinstance(volume_name, str):
                 continue
             volume = _docker(["volume", "inspect", volume_name])
-            assert volume.returncode != 0, (
-                f"volume {volume_name} still present after fixture teardown"
-            )
+            _assert_inspect_absent("volume", volume_name, volume)
 
 
 def test_pg_source_select_1_and_cleanup(
@@ -133,3 +158,15 @@ def test_pg_source_select_1_and_cleanup(
             json.dumps({"name": container_name, "port": pg_handle.port}),
             encoding="utf-8",
         )
+    hold_path = os.environ.get(SMOKE_HOLD_ENV)
+    if hold_path:
+        deadline = time.monotonic() + SMOKE_HOLD_SECONDS
+        hold = Path(hold_path)
+        while time.monotonic() < deadline:
+            if hold.exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(
+                f"timed out waiting for concurrent smoke release at {hold_path}"
+            )

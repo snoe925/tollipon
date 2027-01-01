@@ -28,6 +28,9 @@ POLL_INTERVAL_SECONDS = 0.25
 PG_USER = "postgres"
 PG_DATABASE = "postgres"
 PG_CONTAINER_PORT = "5432"
+# Test-only override so isolation probes can use a known sentinel without
+# persisting the random fixture password. Unset in normal runs.
+TEST_PASSWORD_ENV = "TOLLIPON_PG_TEST_PASSWORD"
 
 
 class PostgresFixtureError(RuntimeError):
@@ -277,7 +280,7 @@ def _raise_with_cleanup(
 def postgres_container() -> Iterator[PostgresHandle]:
     """Start one uniquely named container and always attempt owned cleanup."""
     name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
-    password = secrets.token_urlsafe(24)
+    password = os.environ.get(TEST_PASSWORD_ENV) or secrets.token_urlsafe(24)
     conn: psycopg.Connection | None = None
     try:
         startup_deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
