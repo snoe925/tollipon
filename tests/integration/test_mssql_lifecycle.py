@@ -618,10 +618,19 @@ def test_create_login_failure_omits_sentinel_and_cleans_up(
 ) -> None:
     fake = FakeDocker()
     master = TrackingConn("master")
+
+    def _execute_login(sql: str, _params: object = None) -> None:
+        master.last_sql = sql
+        if "CREATE LOGIN" in sql:
+            raise FakePymssql.Error(
+                f"driver rejected CREATE LOGIN PASSWORD={PASSWORD} sql={sql}"
+            )
+
+    master.execute = _execute_login  # type: ignore[method-assign]
     connect, opened = _provision_connect_factory()
     monkeypatch.setenv(ACCEPT_EULA_ENV, ACCEPT_EULA_VALUE)
-    monkeypatch.setenv(mssql_fixture.FAIL_STAGE_ENV, "create_login")
     monkeypatch.setattr(mssql_fixture, "_require_supported_host", lambda: None)
+    monkeypatch.setattr(mssql_fixture, "_require_pymssql", lambda: FakePymssql)
     monkeypatch.setattr(mssql_fixture, "_docker", fake)
     monkeypatch.setattr(mssql_fixture, "generate_password", lambda: PASSWORD)
     monkeypatch.setattr(mssql_fixture, "_connect", connect)
@@ -642,7 +651,62 @@ def test_create_login_failure_omits_sentinel_and_cleans_up(
 
     text = _error_text(caught.value)
     assert PASSWORD not in text
-    assert "credential-bearing" in text or "injected create_login" in text
+    assert "credential-bearing" in text
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
     assert master.closed is True
     assert opened == []
+    assert _rm_targets(fake) == [CONTAINER_ID]
+
+
+def test_readiness_query_failure_closes_handle_then_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeDocker()
+    first = TrackingConn("first")
+    second = TrackingConn("second")
+    attempts = {"count": 0}
+
+    def _failing_then_ready_execute(sql: str, _params: object = None) -> None:
+        first.last_sql = sql
+        raise FakePymssql.Error(f"SELECT 1 failed password={PASSWORD}")
+
+    first.execute = _failing_then_ready_execute  # type: ignore[method-assign]
+    first.fetchone = lambda: (1,)  # type: ignore[method-assign]
+    second.fetchone = lambda: (1,)  # type: ignore[method-assign]
+
+    def _connect(port: int, user: str, password: str, database: str) -> TrackingConn:
+        del port, user, database
+        attempts["count"] += 1
+        if password != PASSWORD:
+            raise AssertionError("unexpected password during readiness")
+        return first if attempts["count"] == 1 else second
+
+    monkeypatch.setenv(ACCEPT_EULA_ENV, ACCEPT_EULA_VALUE)
+    monkeypatch.setattr(mssql_fixture, "_require_supported_host", lambda: None)
+    monkeypatch.setattr(mssql_fixture, "_require_pymssql", lambda: FakePymssql)
+    monkeypatch.setattr(mssql_fixture, "_docker", fake)
+    monkeypatch.setattr(mssql_fixture, "generate_password", lambda: PASSWORD)
+    monkeypatch.setattr(mssql_fixture, "_connect", _connect)
+    monkeypatch.setattr(mssql_fixture, "READY_DEADLINE_SECONDS", 1.0)
+    monkeypatch.setattr(mssql_fixture, "POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        mssql_fixture.uuid,
+        "uuid4",
+        lambda: type("U", (), {"hex": "fixedname0001"})(),
+    )
+    monkeypatch.setattr(
+        mssql_fixture,
+        "_provision",
+        lambda master, *_args, **_kwargs: (master, master, master, "16.0.1000.6"),
+    )
+
+    with mssql_container() as handle:
+        assert handle.admin is second
+        assert first.closed is True
+        assert second.closed is False
+
+    assert attempts["count"] == 2
+    assert first.closed is True
+    assert second.closed is True
     assert _rm_targets(fake) == [CONTAINER_ID]

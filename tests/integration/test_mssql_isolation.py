@@ -683,11 +683,17 @@ def test_failed_decoy_start_does_not_remove_unowned_same_name_container() -> Non
 
 
 @pytest.mark.parametrize(
-    "stage",
-    ["start", "inspect", "admin_connect", "create_login"],
+    ("stage", "expected"),
+    [
+        ("start", "injected start driver failure"),
+        ("inspect", "injected inspect driver failure"),
+        ("readiness", "injected readiness driver failure"),
+        ("admin_connect", "injected admin_connect driver failure"),
+        ("create_login", "credential-bearing SQL Server statement failed"),
+    ],
 )
 def test_injected_failure_output_omits_credentials(
-    tmp_path: Path, stage: str
+    tmp_path: Path, stage: str, expected: str
 ) -> None:
     ownership = tmp_path / f"owner-{stage}.txt"
     result = _run_pytest(
@@ -703,10 +709,12 @@ def test_injected_failure_output_omits_credentials(
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
+    assert expected in output, output
     assert PASSWORD_SENTINEL not in output
     owned = _read_ownership(ownership)
-    if owned is not None:
-        assert _container_state(owned[0]) == "absent", output
+    assert owned is not None, output
+    assert owned[0].startswith(CONTAINER_PREFIX)
+    assert _container_state(owned[0]) == "absent", output
     leftover_files = [
         path
         for path in tmp_path.rglob("*")

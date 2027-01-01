@@ -415,23 +415,43 @@ def _connect(
         raise MssqlFixtureError(message) from None
 
 
+def _transient_ready_errors() -> tuple[type[BaseException], ...]:
+    pymssql = _require_pymssql()
+    return (pymssql.Error, OSError, MssqlFixtureError)
+
+
 def _wait_until_ready(name: str, port: int, password: str, owner_token: str) -> Any:
     deadline = time.monotonic() + READY_DEADLINE_SECONDS
     last_error: BaseException | None = None
+    transient = _transient_ready_errors()
     while time.monotonic() < deadline:
         conn: Any | None = None
+        transferred = False
         try:
             conn = _connect(port, ADMIN_USER, password, "master")
+            _inject_failure("readiness", password)
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 row = cur.fetchone()
             if row is not None and row[0] == 1:
-                return conn
-            conn.close()
-        except (MssqlFixtureError, OSError) as exc:
-            last_error = exc
-            if conn is not None:
-                conn.close()
+                transferred = True
+                ready = conn
+                conn = None
+                password = ""
+                return ready
+            last_error = MssqlFixtureError("SELECT 1 did not return 1")
+        except transient as exc:
+            last_error = MssqlFixtureError(_sanitize(str(exc), password))
+        finally:
+            if conn is not None and not transferred:
+                try:
+                    conn.close()
+                except Exception as close_exc:  # noqa: BLE001
+                    last_error = MssqlFixtureError(
+                        "Failed to close unsuccessful readiness connection: "
+                        f"{_sanitize(str(close_exc), password)}"
+                    )
+                conn = None
         time.sleep(POLL_INTERVAL_SECONDS)
 
     logs = _container_logs(name, owner_token, password)
@@ -560,13 +580,10 @@ def _sql_nvarchar(value: str) -> str:
 def _inject_failure(stage: str, password: str) -> None:
     if os.environ.get(FAIL_STAGE_ENV) != stage:
         return
-    message = _sanitize(
-        f"injected {stage} failure password={password} "
-        f"MSSQL_SA_PASSWORD={password}",
-        password,
+    raise RuntimeError(
+        f"injected {stage} driver failure password={password} "
+        f"MSSQL_SA_PASSWORD={password}"
     )
-    password = ""
-    raise MssqlFixtureError(message)
 
 
 def _execute(
@@ -638,6 +655,21 @@ def _product_version(conn: Any, *secrets_to_hide: str) -> str:
     return version
 
 
+def _fresh_public_error(
+    exc: BaseException, *secrets_to_hide: str
+) -> MssqlFixtureError:
+    """Return a new sanitized error with no original traceback or context."""
+    if isinstance(exc, BaseExceptionGroup):
+        parts = [
+            _sanitize(str(nested), *secrets_to_hide) for nested in exc.exceptions
+        ]
+        message = "; ".join(part for part in parts if part) or _sanitize(
+            str(exc), *secrets_to_hide
+        )
+        return MssqlFixtureError(message)
+    return MssqlFixtureError(_sanitize(str(exc), *secrets_to_hide))
+
+
 def _provision(
     master: Any,
     port: int,
@@ -648,7 +680,7 @@ def _provision(
 ) -> tuple[Any, Any, Any, str]:
     secrets_to_hide = (admin_password, mutation_password, replication_password)
     try:
-        return _provision_inner(
+        return _provision_body(
             master,
             port,
             admin_password,
@@ -658,101 +690,15 @@ def _provision(
             secrets_to_hide,
         )
     except Exception as exc:  # noqa: BLE001
-        sanitized = _sanitize_exception(
-            exc, admin_password, mutation_password, replication_password
-        )
+        public = _fresh_public_error(exc, *secrets_to_hide)
         admin_password = ""
         mutation_password = ""
         replication_password = ""
         secrets_to_hide = ("", "", "")
-        raise sanitized from None
+        raise public from None
 
 
-def _provision_inner(
-    master: Any,
-    port: int,
-    admin_password: str,
-    mutation_password: str,
-    replication_password: str,
-    opened: list[tuple[Any, str, str]],
-    secrets_to_hide: tuple[str, ...],
-) -> tuple[Any, Any, Any, str]:
-    try:
-        return _provision_steps(
-            master,
-            port,
-            admin_password,
-            mutation_password,
-            replication_password,
-            opened,
-            secrets_to_hide,
-        )
-    except Exception as exc:  # noqa: BLE001
-        sanitized = _sanitize_exception(exc, *secrets_to_hide)
-        admin_password = ""
-        mutation_password = ""
-        replication_password = ""
-        secrets_to_hide = ("", "", "")
-        raise sanitized from None
-
-
-def _provision_steps(
-    master: Any,
-    port: int,
-    admin_password: str,
-    mutation_password: str,
-    replication_password: str,
-    opened: list[tuple[Any, str, str]],
-    secrets_to_hide: tuple[str, ...],
-) -> tuple[Any, Any, Any, str]:
-    try:
-        return _provision_steps_inner(
-            master,
-            port,
-            admin_password,
-            mutation_password,
-            replication_password,
-            opened,
-            secrets_to_hide,
-        )
-    except Exception as exc:  # noqa: BLE001
-        sanitized = _sanitize_exception(exc, *secrets_to_hide)
-        admin_password = ""
-        mutation_password = ""
-        replication_password = ""
-        secrets_to_hide = ("", "", "")
-        raise sanitized from None
-
-
-def _provision_steps_inner(
-    master: Any,
-    port: int,
-    admin_password: str,
-    mutation_password: str,
-    replication_password: str,
-    opened: list[tuple[Any, str, str]],
-    secrets_to_hide: tuple[str, ...],
-) -> tuple[Any, Any, Any, str]:
-    try:
-        return _provision_steps_body(
-            master,
-            port,
-            admin_password,
-            mutation_password,
-            replication_password,
-            opened,
-            secrets_to_hide,
-        )
-    except Exception as exc:  # noqa: BLE001
-        sanitized = _sanitize_exception(exc, *secrets_to_hide)
-        admin_password = ""
-        mutation_password = ""
-        replication_password = ""
-        secrets_to_hide = ("", "", "")
-        raise sanitized from None
-
-
-def _provision_steps_body(
+def _provision_body(
     master: Any,
     port: int,
     admin_password: str,
@@ -883,22 +829,6 @@ def _raise_with_cleanup(
     )
 
 
-def _sanitize_exception(
-    exc: BaseException, *secrets_to_hide: str
-) -> BaseException:
-    if isinstance(exc, MssqlFixtureError):
-        message = _sanitize(str(exc), *secrets_to_hide)
-        if message == str(exc):
-            return exc
-        return MssqlFixtureError(message)
-    if isinstance(exc, BaseExceptionGroup):
-        return BaseExceptionGroup(
-            _sanitize(str(exc), *secrets_to_hide),
-            [_sanitize_exception(nested, *secrets_to_hide) for nested in exc.exceptions],
-        )
-    return MssqlFixtureError(_sanitize(str(exc), *secrets_to_hide))
-
-
 @contextmanager
 def mssql_container() -> Iterator[MssqlHandle]:
     """Start one uniquely named SQL Server container and always clean it up."""
@@ -947,7 +877,12 @@ def mssql_container() -> Iterator[MssqlHandle]:
             replication=replication,
         )
     except Exception as exc:  # noqa: BLE001
-        raise _sanitize_exception(exc, *secrets_to_hide) from None
+        public = _fresh_public_error(exc, *secrets_to_hide)
+        admin_password = ""
+        mutation_password = ""
+        replication_password = ""
+        secrets_to_hide = ("", "", "")
+        raise public from None
     finally:
         primary = sys.exception()
         cleanup_errors: list[BaseException] = []
