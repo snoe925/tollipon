@@ -24,6 +24,9 @@ TargetFactory = Callable[[], psycopg.Connection]
 _TARGET_LOCK_KEY1 = 84001
 _TARGET_LOCK_KEY2 = 1
 _TARGET_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(%s, %s)"
+_TARGET_RELATION_LOCK_SQL = (
+    'LOCK TABLE public."user" IN SHARE ROW EXCLUSIVE MODE'
+)
 
 _CREATE_TARGET_SQL = """
 CREATE TABLE public."user" (
@@ -156,10 +159,16 @@ def sync_sqlserver_users(
     claim a multi-query snapshot.
 
     The target transaction takes a fixed advisory lock before the source
-    read so only one writer applies ``public."user"``. Schema creation,
-    inserts and updates share that transaction. Destination-only rows are
-    preserved. A busy writer is rejected. Errors roll back destination
-    work and propagate.
+    read so only one writer applies ``public."user"``. If the table
+    already exists, a SHARE ROW EXCLUSIVE relation lock is held from
+    schema validation through commit so concurrent ALTER cannot change
+    the mapping mid-run. Schema creation, inserts and updates share that
+    transaction. Destination-only rows are preserved. A busy writer is
+    rejected. Errors roll back destination work and propagate.
+
+    External writers or DDL that do not follow this protocol remain
+    outside the guarantee except while an active run holds the relation
+    lock.
     """
     target = target_factory()
     try:
@@ -282,6 +291,7 @@ def _ensure_target_schema(target: psycopg.Connection) -> None:
         if not exists:
             cur.execute(_CREATE_TARGET_SQL)
             return
+        cur.execute(_TARGET_RELATION_LOCK_SQL)
         cur.execute(_TARGET_COLUMNS_SQL)
         columns = tuple(
             (str(name), str(type_name), bool(not_null))

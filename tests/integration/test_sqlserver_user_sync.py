@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import Any, Self
 
@@ -385,6 +386,7 @@ def _normalize_sql(sql: str) -> str:
 _ALLOWED_REPLAY_SQL = frozenset(
     {
         _normalize_sql("SELECT pg_try_advisory_xact_lock(%s, %s)"),
+        _normalize_sql('LOCK TABLE public."user" IN SHARE ROW EXCLUSIVE MODE'),
         _normalize_sql(_TARGET_EXISTS_SQL),
         _normalize_sql(
             """
@@ -1105,3 +1107,86 @@ def test_unpaired_utf16_surrogate_fails_closed(
         mutation.close()
     assert still_raw is not None
     assert bytes(still_raw[0]) == b"\x00\xd8"
+
+
+_ALTER_EMAIL_SQL = (
+    'ALTER TABLE public."user" ALTER COLUMN email TYPE VARCHAR'
+)
+
+
+def test_relation_lock_blocks_alter_and_next_run_rejects_schema(
+    mssql_handle: MssqlHandle,
+    pg_handle: PostgresHandle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tollipon import sqlserver_users
+
+    source_factory, target_factory = _factories(mssql_handle, pg_handle)
+    mutation = mssql_handle.connect_mutation()
+    try:
+        seed(mutation)
+    finally:
+        mutation.close()
+
+    first = sync_sqlserver_users(source_factory, target_factory)
+    assert first.inserted == 4
+    snapshot = _reopen_target_rows(pg_handle)
+    assert snapshot == _SEED_BY_ID
+
+    hold = threading.Event()
+    release = threading.Event()
+    real_writer = sqlserver_users._write_sqlserver_user_rows
+
+    def pausing_writer(
+        conn: psycopg.Connection,
+        inserts: list[UserRow],
+        updates: list[UserRow],
+    ) -> None:
+        hold.set()
+        assert release.wait(15)
+        real_writer(conn, inserts, updates)
+
+    monkeypatch.setattr(
+        sqlserver_users, "_write_sqlserver_user_rows", pausing_writer
+    )
+
+    errors: list[BaseException] = []
+
+    def run_sync() -> None:
+        try:
+            sync_sqlserver_users(source_factory, target_factory)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_sync)
+    worker.start()
+    assert hold.wait(15)
+
+    alter = pg_handle.connect()
+    try:
+        with alter.cursor() as cur:
+            cur.execute("SET lock_timeout = '500ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                cur.execute(_ALTER_EMAIL_SQL)
+        alter.rollback()
+    finally:
+        alter.close()
+
+    release.set()
+    worker.join(15)
+    assert not worker.is_alive()
+    assert errors == []
+    assert _reopen_target_rows(pg_handle) == snapshot
+
+    monkeypatch.undo()
+    alter = pg_handle.connect()
+    try:
+        with alter.cursor() as cur:
+            cur.execute(_ALTER_EMAIL_SQL)
+        alter.commit()
+    finally:
+        alter.close()
+
+    with pytest.raises(IncompatibleSchema, match="PostgreSQL"):
+        sync_sqlserver_users(source_factory, target_factory)
+    assert _reopen_target_rows(pg_handle) == snapshot
