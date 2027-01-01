@@ -78,6 +78,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #14](https://github.com/snoe925/tollipon/pull/14) head `bc03151ab0e4d943490f63841c55809021faa1ab`: **approved**. Independent literal SQL, proxy return/chain, replay guard and negative same-data rewrite tests resolve the blocker. [Exact-head CI](https://github.com/snoe925/tollipon/actions/runs/53164997752) passed. Grok notified; T009 starts after merge. Combined CI through T006–T008 also passed.
 - Owner selected SQL Server 2022 Developer and pymssql, explicitly confirmed native x86-64 runner. [Decision 0002](decisions/0002-sqlserver-driver-and-version.md) and [design](sqlserver.md) committed; T017 fixture precedes T004 source-to-PostgreSQL baseline and T014 source summaries. These remain gated per roadmap.
 
-**Review checkpoint (implementation):** `8f6a6eed27898883965613dba9b71d56e4a06331`
+### 2027-01-01 — All baseline validation PRs merged
+
+- [T005 PR #14](https://github.com/snoe925/tollipon/pull/14) merged the exact approved head as `e8adc9eaf4efbc35ef1521c3ed6493f4313fe569`. T005–T008 dependencies now merged.
+- Opened and dispatched [T009 issue #16](https://github.com/snoe925/tollipon/issues/16) for fresh-clone release checks, README and CI. The milestone remains open until T009 passes; then T010/T011 and T017 may start independently.
+
+**Review checkpoint (implementation):** `e8adc9eaf4efbc35ef1521c3ed6493f4313fe569`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
