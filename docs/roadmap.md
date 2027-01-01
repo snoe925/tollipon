@@ -23,7 +23,7 @@ Dispatch T001 and T002 first. Prioritize T003 as soon as both land. Run T008 alo
 
 ## 2. Saved source hashes
 
-**Progress 2027-01-01:** T010, T011 and [T012](https://github.com/snoe925/tollipon/pull/25) merged and [combined main CI](https://github.com/snoe925/tollipon/actions/runs/53181475473) green. [T013 recovery](https://github.com/snoe925/tollipon/issues/26) dispatched; milestone awaits interruption/restart acceptance.
+**Accepted 2027-01-01:** T010, T011, [T012](https://github.com/snoe925/tollipon/pull/25) and [T013](https://github.com/snoe925/tollipon/pull/28) merged and [main CI](https://github.com/snoe925/tollipon/actions/runs/53184805012) green. Recovery proven with test-side faults around actual commits and reopened file state, not external process termination.
 
 Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint contract](source-checkpoints.md). T010 and T011 can run in parallel. T012 must commit data and progress together from its first implementation. T013 proves recovery under failure.
 
