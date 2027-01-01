@@ -139,6 +139,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [Combined main CI 53174492514](https://github.com/snoe925/tollipon/actions/runs/53174492514) passed on `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`. Opened and sent Grok [T012 issue #24](https://github.com/snoe925/tollipon/issues/24), wiring atomic changed-range apply and skip behavior, with source identity and full-run writer ownership gates. T013 remains gated.
 - [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) head `531670f196f5d486241d7d21868e69b454c952d3`: remaining change requested. Readiness closure/retry and fresh sanitized error boundary satisfactory, but new code clears redaction tokens before Docker cleanup on primary error. Keep them until cleanup finishes; prove combined primary/cleanup errors remain sanitized. Grok notified, no merge authorized.
 
+### 2027-01-01 — T017 approved; T012 initial review
+
+- [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) head `e0740d7e80a97f93be73468795054893ad5c0b2a`: **approved**. Redaction values retained through cleanup and combined error regression passes; previous lifecycle fixes retained. [Default CI 53175680313](https://github.com/snoe925/tollipon/actions/runs/53175680313) succeeded; PR reports real SQL Server 16.0.4335.5 Developer / pymssql 2.6.1 / FreeTDS 1.6.7 x86-64 opt-in suite on 3.13/3.14 (72 passed, two expected skips). No independent local rerun. Grok authorized exact-head merge; T004 waits for combined main CI.
+- [T012 PR #25](https://github.com/snoe925/tollipon/pull/25) head `acb155c17d90d9f453d6afa82085a2f69ad2fd27`: **changes required**. Require schema validation in source snapshot plus schema stability, target close even when source cleanup fails, avoid extra full COUNT scan while preserving summary completeness, and fail-closed replay spy. Example counts/transaction/source identity/overlap direction good. Grok notified; no merge authorized.
+
 **Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
