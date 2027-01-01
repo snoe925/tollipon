@@ -1,4 +1,4 @@
-"""Full-scan user replica acceptance: steps 1–4 from docs/user-sync.md."""
+"""Full-scan user replica acceptance: steps 1–5 from docs/user-sync.md."""
 
 from __future__ import annotations
 
@@ -102,6 +102,31 @@ def test_user_sync(pg_source: psycopg.Connection, tmp_path: Path) -> None:
     assert rows == _AFTER_CHANGE_BY_ID
     assert rows == _source_rows(pg_source)
     assert len(rows) == 5
+    step4_snapshot = rows
+
+    # Step 5: delete id 42 from source. Destination preserves Ada exactly.
+    _delete_source_user(pg_source, 42)
+    result = sync_users(pg_source, target)
+    assert result == SyncResult(
+        inserted=0, updated=0, unchanged=4, destination_only=1
+    )
+    rows = _reopen_target_rows(target)
+    _assert_typed_rows(rows)
+    assert rows == _AFTER_CHANGE_BY_ID
+    assert rows == step4_snapshot
+    assert len(rows) == 5
+    ada = next(row for row in rows if row[0] == 42)
+    assert ada == (42, "ada@example.test", "Ada O'Neil", True)
+    source_after_delete = _source_rows(pg_source)
+    assert all(row[0] != 42 for row in source_after_delete)
+    assert len(source_after_delete) == 4
+
+
+def _delete_source_user(conn: psycopg.Connection, user_id: int) -> None:
+    """Commit a source delete. Destination extras are intentional drift."""
+    with conn.cursor() as cur:
+        cur.execute('DELETE FROM public."user" WHERE id = %s', (user_id,))
+    conn.commit()
 
 
 def _uncommitted_caller_rows(
