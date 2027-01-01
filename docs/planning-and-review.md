@@ -108,6 +108,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #21](https://github.com/snoe925/tollipon/pull/21) head `53f59b35efa6f9fc0c2ff72aa9f5fd2a2e854315`: **changes required**. DuckDB ASCII-case-insensitive identifiers can be registered separately, allowing a job alias to resurrect stale hashes against the same physical table; catalog existence checks can see attached or temporary tables. Also requested direct missing-target load check and fail-closed malformed/duplicate metadata validation. Caller transaction and T012 serialization boundaries accepted.
 - Grok notified. Await revision with real alias/job-switch, same-name catalog decoy, absent target and malformed metadata regressions. No merge authorized.
 
+### 2027-01-01 — T011 initial review
+
+- [PR #22](https://github.com/snoe925/tollipon/pull/22) head `b292d3b15604b0f588a3104b36bdf3decfeca288`: **changes required**. PostgreSQL numeric division may round before floor at near-boundary large BIGINT keys, mismatching summary and payload ranges; require exact integer quotient/remainder with extreme-boundary regressions. Use the built-in ordered bytea aggregate rather than hex amplification. Make framing bytes independent of `standard_conforming_strings` and clarify exclusive connection use. Reference vectors and read-only snapshot direction are good.
+- Grok notified; revised exact-head CI required; no merge authorized.
+
 **Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
