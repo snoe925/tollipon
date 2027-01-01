@@ -1,6 +1,6 @@
 # One-way replication roadmap
 
-**Owner-directed pause (2027-01-01):** finish T013 and T004, verify approved merges and combined main CI, then stop implementation. T014, T015, T016 and any other new work remain on hold until the owner explicitly resumes, even when dependency-ready.
+**Implementation paused (2027-01-01):** T013 and T004 have merged at their independently approved heads; [combined main CI](https://github.com/snoe925/tollipon/actions/runs/53188847642) is green. No new work is authorized. T014, T015, T016 remain on hold until the owner explicitly resumes.
 
 ## 1. Full-scan reference
 
@@ -36,7 +36,7 @@ Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint con
 
 ## 3. Second source, independent audit and performance
 
-**Progress 2027-01-01:** [T017](https://github.com/snoe925/tollipon/pull/23) merged on verified main; actual opt-in SQL Server 2022 Developer/pymssql Linux x86-64 test evidence is in the PR. [T004 full scan](https://github.com/snoe925/tollipon/issues/27) dispatched alongside T013.
+**Accepted 2027-01-01:** [T017](https://github.com/snoe925/tollipon/pull/23) and [T004](https://github.com/snoe925/tollipon/pull/29) merged and verified on main. SQL Server 2022 Developer/pymssql native x86-64 full-scan reference passes actual opt-in acceptance (PR-reported tests). 2019 compatibility remains unverified on an actual 2019 server; SQL Server hash work is paused.
 
 The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, with its fixture and driver smoke test before full-scan replication. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
 
