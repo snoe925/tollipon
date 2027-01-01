@@ -152,6 +152,12 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 
 - [PR #25](https://github.com/snoe925/tollipon/pull/25) head `477b0a27a018db5b00a4272664ae86666b51d554`: **approved**. Cursor rowcount validates zero/partial/full enumeration, explicit outer ordering, seeded regression protects checkpoint metadata and target rows, genuine empty source retires only metadata. One summary scan, no target hashing or unchanged payload reads/writes. [Exact-head CI 53178971107](https://github.com/snoe925/tollipon/actions/runs/53178971107) all five jobs succeeded, Python 3.13/3.14 job logs each 107 passed/1 intentional sentinel skip; no independent local rerun. [Review](https://github.com/snoe925/tollipon/pull/25#pullrequestreview-6585239973) and exact-head merge request sent to Grok. T013 awaits verified merge and main CI. T017 remains approved and pending merge.
 
-**Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
+### 2027-01-01 — T017/T012 merged and next tasks dispatched
+
+- [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) merged the approved `e0740d7e80a97f93be73468795054893ad5c0b2a` as `d3086dbe33a06342330aa20a69d545fdc2b4e5a9`; [main CI 53181437228](https://github.com/snoe925/tollipon/actions/runs/53181437228) succeeded. Previously reviewed actual opt-in SQL Server 2022/pymssql evidence separate from default CI.
+- [T012 PR #25](https://github.com/snoe925/tollipon/pull/25) merged approved `477b0a27a018db5b00a4272664ae86666b51d554` as `0592dbe464db5b7ba56d7071ddf79f373c6aa648`. Combined [main CI 53181475473](https://github.com/snoe925/tollipon/actions/runs/53181475473) five jobs passed; actual 3.13/3.14 logs each 125 passed, 1 expected sentinel skip, 16 SQL Server tests deselected, plus separate baseline test passed. No independent local rerun.
+- [T013 #26](https://github.com/snoe925/tollipon/issues/26) and [T004 #27](https://github.com/snoe925/tollipon/issues/27) ready, no duplicate issue/branch/PR found, dispatched in parallel to Grok. T013 recovery includes actual lost commit acknowledgment and changed source on reopen. T004 follows pymssql/native x86-64 SQL Server 2022 to PostgreSQL full scan, no hashes. T014 waits for both; T015 waits for T013.
+
+**Review checkpoint (implementation):** `0592dbe464db5b7ba56d7071ddf79f373c6aa648`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
