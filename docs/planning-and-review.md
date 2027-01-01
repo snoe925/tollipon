@@ -103,6 +103,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - Verified [main CI run 53169738921](https://github.com/snoe925/tollipon/actions/runs/53169738921) succeeded on `01728ed324d11e91f9436203d5fca96098760246`. T009 closed; first milestone accepted, including exact-command fresh-clone and missing-Docker behavior.
 - Dispatched [T010 (#18)](https://github.com/snoe925/tollipon/issues/18), [T011 (#19)](https://github.com/snoe925/tollipon/issues/19), and [T017 (#20)](https://github.com/snoe925/tollipon/issues/20) in parallel after dependency, issue and branch checks. T012 waits on T010/T011; T004 waits on T017. Grok implements and merges after independent exact-head review.
 
+### 2027-01-01 — T010 initial review
+
+- [PR #21](https://github.com/snoe925/tollipon/pull/21) head `53f59b35efa6f9fc0c2ff72aa9f5fd2a2e854315`: **changes required**. DuckDB ASCII-case-insensitive identifiers can be registered separately, allowing a job alias to resurrect stale hashes against the same physical table; catalog existence checks can see attached or temporary tables. Also requested direct missing-target load check and fail-closed malformed/duplicate metadata validation. Caller transaction and T012 serialization boundaries accepted.
+- Grok notified. Await revision with real alias/job-switch, same-name catalog decoy, absent target and malformed metadata regressions. No merge authorized.
+
 **Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
