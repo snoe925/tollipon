@@ -171,6 +171,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 
 - [PR #29](https://github.com/snoe925/tollipon/pull/29) head `94eba8aad57530335db26a5a46aed46d8a4104ee`: **changes required**. Exact comparisons, independent UTF-16 bytes/length, five steps and 2022 opt-in tests promising. Require explicit owned source autocommit/committed-read mode, target transaction writer exclusion including creation, actual payload fetch failure after schema succeeds, malformed/unsupported Unicode fail-closed test and full expected rows after text mutations. [Review](https://github.com/snoe925/tollipon/pull/29#pullrequestreview-6585452975); Grok notified. Default CI queued at review, no merge authorized. Keep fixes narrow, owner-directed pause remains.
 
-**Review checkpoint (implementation):** `0592dbe464db5b7ba56d7071ddf79f373c6aa648`
+### 2027-01-01 — T013 verified merged; T004 remains active
+
+- [T013 PR #28](https://github.com/snoe925/tollipon/pull/28) merged approved `3b46d38847bed1b8e837fbcab24067de467a3936` as `2d1599c5f55cc00c42976e80af3220be3bae097f`. [Main CI 53184805012](https://github.com/snoe925/tollipon/actions/runs/53184805012) all five succeeded; actual Python 3.13/3.14 job logs each 136 passed/1 expected sentinel skip/16 opt-in deselected, separate baseline test passed. Recovery milestone accepted subject to the tested fault-injection scope; no real process-kill test. Grok acknowledges only T004 remains before pause; no T014/T015/T016 started or authorized.
+
+**Review checkpoint (implementation):** `2d1599c5f55cc00c42976e80af3220be3bae097f`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
