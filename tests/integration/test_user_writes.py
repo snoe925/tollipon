@@ -33,6 +33,25 @@ _SAME_DATA_REWRITE_SQL = (
     'SELECT id, email, display_name, active FROM "user"'
 )
 
+# Independent baseline SQL. These literals are the test oracle, not production constants.
+_BASELINE_CREATE_SQL = """
+CREATE TABLE IF NOT EXISTS "user" (
+    id BIGINT PRIMARY KEY,
+    email VARCHAR NOT NULL,
+    display_name VARCHAR,
+    active BOOLEAN NOT NULL
+)
+""".strip()
+_BASELINE_SELECT_SQL = (
+    'SELECT id, email, display_name, active FROM "user" ORDER BY id'
+)
+_BASELINE_INSERT_SQL = (
+    'INSERT INTO "user" (id, email, display_name, active) VALUES (?, ?, ?, ?)'
+)
+_BASELINE_UPDATE_SQL = (
+    'UPDATE "user" SET email = ?, display_name = ?, active = ? WHERE id = ?'
+)
+
 
 def _normalize_sql(sql: str) -> str:
     return " ".join(sql.split())
@@ -40,14 +59,14 @@ def _normalize_sql(sql: str) -> str:
 
 _ALLOWED_NON_MUTATING_SQL = frozenset(
     {
-        _normalize_sql(users_mod._CREATE_TARGET_SQL),
-        _normalize_sql(users_mod._SELECT_TARGET_SQL),
+        _normalize_sql(_BASELINE_CREATE_SQL),
+        _normalize_sql(_BASELINE_SELECT_SQL),
     }
 )
 _ALLOWED_ROW_WRITE_SQL = frozenset(
     {
-        _normalize_sql(users_mod._INSERT_SQL),
-        _normalize_sql(users_mod._UPDATE_SQL),
+        _normalize_sql(_BASELINE_INSERT_SQL),
+        _normalize_sql(_BASELINE_UPDATE_SQL),
     }
 )
 _ALLOWED_CONNECTION_METHODS = frozenset({"begin", "commit", "rollback", "close"})
@@ -110,22 +129,41 @@ class _RecordingConnection:
         self.replay_guard = replay_guard
         self.row_writes: list[tuple[str, object]] = []
         self.unexpected_mutations: list[tuple[str, object]] = []
+        self._result: object | None = None
 
-    def execute(self, query: str, parameters: object = None) -> object:
+    def execute(self, query: str, parameters: object = None) -> _RecordingConnection:
         normalized = _normalize_sql(query)
         if normalized in _ALLOWED_NON_MUTATING_SQL:
-            if parameters is None:
-                return self._conn.execute(query)
-            return self._conn.execute(query, parameters)
+            self._result = (
+                self._conn.execute(query)
+                if parameters is None
+                else self._conn.execute(query, parameters)
+            )
+            return self
         if self.replay_guard or normalized not in _ALLOWED_ROW_WRITE_SQL:
             self.unexpected_mutations.append((query, parameters))
             raise UnexpectedDestinationMutation(
                 f"unexpected destination SQL during sync: {query!r}"
             )
         self.row_writes.append((query, parameters))
-        if parameters is None:
-            return self._conn.execute(query)
-        return self._conn.execute(query, parameters)
+        self._result = (
+            self._conn.execute(query)
+            if parameters is None
+            else self._conn.execute(query, parameters)
+        )
+        return self
+
+    def fetchall(self) -> object:
+        if self._result is None:
+            raise UnexpectedDestinationMutation(
+                "fetchall called before an allowed destination execute"
+            )
+        fetchall = getattr(self._result, "fetchall", None)
+        if not callable(fetchall):
+            raise UnexpectedDestinationMutation(
+                "destination execute result does not expose fetchall"
+            )
+        return fetchall()
 
     def executemany(self, query: str, parameters: object = None) -> object:
         self.unexpected_mutations.append((query, parameters))
@@ -133,14 +171,17 @@ class _RecordingConnection:
             f"unexpected destination executemany during sync: {query!r}"
         )
 
-    def begin(self) -> object:
-        return self._conn.begin()
+    def begin(self) -> _RecordingConnection:
+        self._conn.begin()
+        return self
 
-    def commit(self) -> object:
-        return self._conn.commit()
+    def commit(self) -> _RecordingConnection:
+        self._conn.commit()
+        return self
 
-    def rollback(self) -> object:
-        return self._conn.rollback()
+    def rollback(self) -> _RecordingConnection:
+        self._conn.rollback()
+        return self
 
     def close(self) -> object:
         return self._conn.close()
@@ -385,6 +426,44 @@ def test_spy_rejects_same_data_table_rewrite_on_replay(
         writer_spy(conn, inserts, updates)
 
     monkeypatch.setattr(users_mod, "_write_user_rows", rewriting_writer)
+
+    with pytest.raises(
+        UnexpectedDestinationMutation, match="CREATE OR REPLACE TABLE"
+    ):
+        sync_users(pg_source, target)
+
+    assert writer_spy.unexpected_mutations() == [(_SAME_DATA_REWRITE_SQL, None)]
+    rows = _reopen_target_rows(target)
+    _assert_typed_rows(rows)
+    assert rows == snapshot
+
+
+def test_spy_rejects_chained_execute_rewrite_on_replay(
+    pg_source: psycopg.Connection,
+    tmp_path: Path,
+    writer_spy: WriterSpy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chaining execute(allowed).execute(rewrite) must not escape the proxy."""
+    target = tmp_path / "replica.duckdb"
+    seed(pg_source)
+    sync_users(pg_source, target)
+    mutate(pg_source)
+    sync_users(pg_source, target)
+    snapshot = _reopen_target_rows(target)
+    assert snapshot == _AFTER_CHANGE_BY_ID
+
+    writer_spy.arm_replay_guard()
+
+    def chained_rewrite_writer(
+        conn: duckdb.DuckDBPyConnection,
+        inserts: list[users_mod.UserRow],
+        updates: list[users_mod.UserRow],
+    ) -> None:
+        conn.execute(_BASELINE_SELECT_SQL).execute(_SAME_DATA_REWRITE_SQL)
+        writer_spy(conn, inserts, updates)
+
+    monkeypatch.setattr(users_mod, "_write_user_rows", chained_rewrite_writer)
 
     with pytest.raises(
         UnexpectedDestinationMutation, match="CREATE OR REPLACE TABLE"
