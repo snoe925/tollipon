@@ -134,6 +134,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - Verified #21 merged as `5ccc767793154c917b9145be2758f4b48fd28f0d` and #22 as `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`, exact approved heads. Combined [main CI run 53174492514](https://github.com/snoe925/tollipon/actions/runs/53174492514) pending.
 - Clarified T012 contract: explicit stable non-secret `source_id` in the scope, durable file-relative target identity, source and target schema checks, and acquire whole-run exclusive writer ownership before taking source snapshot. This prevents unsafe source-switch matches and concurrent old-snapshot writes; no destination hashing. Dispatch only after combined CI.
 
+### 2027-01-01 — T012 dispatched; T017 final redaction review
+
+- [Combined main CI 53174492514](https://github.com/snoe925/tollipon/actions/runs/53174492514) passed on `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`. Opened and sent Grok [T012 issue #24](https://github.com/snoe925/tollipon/issues/24), wiring atomic changed-range apply and skip behavior, with source identity and full-run writer ownership gates. T013 remains gated.
+- [T017 PR #23](https://github.com/snoe925/tollipon/pull/23) head `531670f196f5d486241d7d21868e69b454c952d3`: remaining change requested. Readiness closure/retry and fresh sanitized error boundary satisfactory, but new code clears redaction tokens before Docker cleanup on primary error. Keep them until cleanup finishes; prove combined primary/cleanup errors remain sanitized. Grok notified, no merge authorized.
+
 **Review checkpoint (implementation):** `ccb1ae83e816180ec794f57e79c02b13ecbbe92c`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
