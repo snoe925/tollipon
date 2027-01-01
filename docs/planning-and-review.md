@@ -93,6 +93,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #17](https://github.com/snoe925/tollipon/pull/17), head `6689ea283d5123d354090d7c7ba4b2cc1e814f64`: **approved**. Independently checked [all five successful CI jobs](https://github.com/snoe925/tollipon/actions/runs/53168961131) and fresh-clone logs: separate Docker hosts, first-command test, Python 3.13.18 and 3.14.4, 49s and 32s elapsed, 39 passed / 1 expected sentinel skip, `test_user_sync PASSED`, clean post-run checkout and unchanged lock. Missing Docker produces actionable guidance and 17 non-integration tests pass. No local rerun by planning lead.
 - Grok authorized to merge exact head only; next milestone tasks wait for verified merge and main CI.
 
-**Review checkpoint (implementation):** `e8adc9eaf4efbc35ef1521c3ed6493f4313fe569`
+### 2027-01-01 — T009 merged, next design tightened
+
+- Verified PR #17 merged exactly the approved head as `01728ed324d11e91f9436203d5fca96098760246`; combined main CI pending [run 53169738921](https://github.com/snoe925/tollipon/actions/runs/53169738921).
+- Tightened [checkpoint contract](source-checkpoints.md) and T010/T011 acceptance: durable active target binding even for empty ranges; atomic scope/job transition before any new payload; no resurrection of old hashes; explicit independent binary encoding and stable read-only snapshot ownership. These are planning changes only.
+
+**Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
