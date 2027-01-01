@@ -4,6 +4,11 @@ The replica table, ``tollipon.source_ranges`` and ``tollipon.target_bindings``
 live in the same destination file. Mutations join the caller's transaction and
 never commit or roll back independently. Missing or incompatible state fails
 closed and never counts as a match.
+
+Destination identity follows DuckDB rules: identifiers are ASCII
+case-insensitive even when quoted, and only a persistent table in the local
+file catalog is a managed target. Source names follow PostgreSQL rules:
+unquoted identifiers fold to lowercase and quoted identifiers keep their case.
 """
 
 from __future__ import annotations
@@ -16,41 +21,25 @@ DIGEST_SIZE = 32
 _MIN_INT64 = -(2**63)
 _MAX_INT64 = 2**63 - 1
 _SCHEMA = "tollipon"
-_BINDINGS = "tollipon.target_bindings"
-_RANGES = "tollipon.source_ranges"
+_RESERVED_CATALOGS = frozenset({"temp", "system"})
 
-_CREATE_SCHEMA_SQL = "CREATE SCHEMA IF NOT EXISTS tollipon"
-_CREATE_BINDINGS_SQL = """
-CREATE TABLE IF NOT EXISTS tollipon.target_bindings (
-    target_table VARCHAR PRIMARY KEY,
-    job_id VARCHAR NOT NULL,
-    source_table VARCHAR NOT NULL,
-    scope_version VARCHAR NOT NULL
+_BINDING_COLUMNS = (
+    ("target_table", "VARCHAR"),
+    ("job_id", "VARCHAR"),
+    ("source_table", "VARCHAR"),
+    ("scope_version", "VARCHAR"),
 )
-""".strip()
-_CREATE_RANGES_SQL = """
-CREATE TABLE IF NOT EXISTS tollipon.source_ranges (
-    job_id VARCHAR NOT NULL,
-    source_table VARCHAR NOT NULL,
-    target_table VARCHAR NOT NULL,
-    scope_version VARCHAR NOT NULL,
-    range_id BIGINT NOT NULL,
-    source_sha256 BLOB NOT NULL,
-    source_count BIGINT NOT NULL,
-    PRIMARY KEY (job_id, source_table, target_table, range_id)
-)
-""".strip()
-
-_BINDING_COLUMNS = ("target_table", "job_id", "source_table", "scope_version")
 _RANGE_COLUMNS = (
-    "job_id",
-    "source_table",
-    "target_table",
-    "scope_version",
-    "range_id",
-    "source_sha256",
-    "source_count",
+    ("job_id", "VARCHAR"),
+    ("source_table", "VARCHAR"),
+    ("target_table", "VARCHAR"),
+    ("scope_version", "VARCHAR"),
+    ("range_id", "BIGINT"),
+    ("source_sha256", "BLOB"),
+    ("source_count", "BIGINT"),
 )
+_BINDING_PK = ("target_table",)
+_RANGE_PK = ("job_id", "source_table", "target_table", "range_id")
 
 
 class CheckpointStoreError(RuntimeError):
@@ -63,6 +52,10 @@ class InvalidCheckpointValue(CheckpointStoreError):
 
 class MissingBindingError(CheckpointStoreError):
     """Raised when progress is requested for a target with no active binding."""
+
+
+class MissingTargetError(CheckpointStoreError):
+    """Raised when the persistent local destination table is absent."""
 
 
 class MalformedCheckpointState(CheckpointStoreError):
@@ -94,36 +87,61 @@ class RangeCheckpoint:
 
 def initialize_schema(conn: duckdb.DuckDBPyConnection) -> None:
     """Create checkpoint metadata tables in the caller's transaction."""
-    conn.execute(_CREATE_SCHEMA_SQL)
-    conn.execute(_CREATE_BINDINGS_SQL)
-    conn.execute(_CREATE_RANGES_SQL)
+    catalog = _local_catalog(conn)
+    schema = _qualify(catalog, _SCHEMA)
+    conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {schema}.target_bindings (
+            target_table VARCHAR PRIMARY KEY,
+            job_id VARCHAR NOT NULL,
+            source_table VARCHAR NOT NULL,
+            scope_version VARCHAR NOT NULL
+        )
+        """.strip()
+    )
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {schema}.source_ranges (
+            job_id VARCHAR NOT NULL,
+            source_table VARCHAR NOT NULL,
+            target_table VARCHAR NOT NULL,
+            scope_version VARCHAR NOT NULL,
+            range_id BIGINT NOT NULL,
+            source_sha256 BLOB NOT NULL,
+            source_count BIGINT NOT NULL,
+            PRIMARY KEY (job_id, source_table, target_table, range_id)
+        )
+        """.strip()
+    )
     _require_compatible_schema(conn)
 
 
-def canonical_target_table(name: str) -> str:
-    """Return the canonical fully qualified DuckDB destination identity."""
-    schema, table = _split_table_name(name, default_schema="main")
-    return f"{_quote_ident(schema)}.{_quote_ident(table)}"
+def resolve_target_table(conn: duckdb.DuckDBPyConnection, name: str) -> str:
+    """Return the canonical persistent local destination identity."""
+    catalog, schema, table = _parse_target_name(conn, name)
+    return _qualify(catalog, schema, table)
 
 
 def canonical_source_table(name: str) -> str:
-    """Return a canonical source table identity without credentials."""
-    schema, table = _split_table_name(name, default_schema="public")
-    return f"{_quote_ident(schema)}.{_quote_ident(table)}"
+    """Return a PostgreSQL source identity without collapsing quoted names."""
+    parts = _parse_qualified_name(name)
+    if len(parts) == 1:
+        schema_name, table_name = "public", _fold_pg_ident(parts[0][0], parts[0][1])
+    elif len(parts) == 2:
+        schema_name = _fold_pg_ident(parts[0][0], parts[0][1])
+        table_name = _fold_pg_ident(parts[1][0], parts[1][1])
+    else:
+        raise InvalidCheckpointValue(
+            f"source table {name!r} must be schema-qualified or a single identifier"
+        )
+    return f"{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
 
 
 def target_table_exists(conn: duckdb.DuckDBPyConnection, target_table: str) -> bool:
-    """Return whether the canonical destination table is present."""
-    schema_name, table_name = _unquote_canonical(canonical_target_table(target_table))
-    row = conn.execute(
-        """
-        SELECT 1
-        FROM duckdb_tables()
-        WHERE schema_name = ? AND table_name = ? AND NOT internal
-        """,
-        [schema_name, table_name],
-    ).fetchone()
-    return row is not None
+    """Return whether the persistent local destination table is present."""
+    catalog, schema, table = _unquote_parts(resolve_target_table(conn, target_table))
+    return _persistent_table(conn, catalog, schema, table) is not None
 
 
 def ensure_target_table(
@@ -133,12 +151,13 @@ def ensure_target_table(
 ) -> bool:
     """Create an absent destination table and clear surviving checkpoints.
 
-    Returns True when the table was missing and has been created. Existing
-    tables are left unchanged. Binding and range rows for a recreated table
-    are removed in the same caller transaction.
+    Returns True when the persistent local table was missing and has been
+    created. Temporary or attached same-name tables do not count as present.
+    Binding and range rows for a recreated table are removed in the same
+    caller transaction.
     """
     _require_compatible_schema(conn)
-    canonical = canonical_target_table(target_table)
+    canonical = resolve_target_table(conn, target_table)
     if target_table_exists(conn, canonical):
         return False
     if type(create_sql) is not str or not create_sql.strip():
@@ -146,7 +165,7 @@ def ensure_target_table(
     conn.execute(create_sql)
     if not target_table_exists(conn, canonical):
         raise MalformedCheckpointState(
-            f"recreating {canonical} did not produce the destination table"
+            f"recreating {canonical} did not produce the persistent local table"
         )
     _delete_target_metadata(conn, canonical)
     return True
@@ -157,11 +176,11 @@ def load_binding(
 ) -> TargetBinding | None:
     """Load the active binding, or None when the registry has no row."""
     _require_compatible_schema(conn)
-    canonical = canonical_target_table(target_table)
+    canonical = _require_present_target(conn, target_table)
     rows = conn.execute(
         f"""
         SELECT target_table, job_id, source_table, scope_version
-        FROM {_BINDINGS}
+        FROM {_bindings_table(conn)}
         WHERE target_table = ?
         """,
         [canonical],
@@ -191,7 +210,7 @@ def transition_binding(
     """
     _require_compatible_schema(conn)
     requested = TargetBinding(
-        target_table=canonical_target_table(target_table),
+        target_table=_require_present_target(conn, target_table),
         job_id=_require_identity(job_id, "job_id"),
         source_table=canonical_source_table(source_table),
         scope_version=_require_identity(scope_version, "scope_version"),
@@ -201,16 +220,16 @@ def transition_binding(
         _assert_ranges_match_binding(conn, requested)
         return current
     conn.execute(
-        f"DELETE FROM {_RANGES} WHERE target_table = ?",
+        f"DELETE FROM {_ranges_table(conn)} WHERE target_table = ?",
         [requested.target_table],
     )
     conn.execute(
-        f"DELETE FROM {_BINDINGS} WHERE target_table = ?",
+        f"DELETE FROM {_bindings_table(conn)} WHERE target_table = ?",
         [requested.target_table],
     )
     conn.execute(
         f"""
-        INSERT INTO {_BINDINGS}
+        INSERT INTO {_bindings_table(conn)}
             (target_table, job_id, source_table, scope_version)
         VALUES (?, ?, ?, ?)
         """,
@@ -227,9 +246,9 @@ def transition_binding(
 def load_checkpoints(
     conn: duckdb.DuckDBPyConnection, target_table: str
 ) -> tuple[RangeCheckpoint, ...]:
-    """Load checkpoints for the active binding. Missing binding fails closed."""
+    """Load checkpoints for the active binding. Missing state fails closed."""
     _require_compatible_schema(conn)
-    canonical = canonical_target_table(target_table)
+    canonical = _require_present_target(conn, target_table)
     binding = load_binding(conn, canonical)
     leftover = _load_range_rows(conn, canonical)
     if binding is None:
@@ -240,9 +259,15 @@ def load_checkpoints(
         raise MissingBindingError(
             f"target {canonical} has no active binding; bootstrap from the source"
         )
-    checkpoints = tuple(_checkpoint_from_row(row) for row in leftover)
+    checkpoints = tuple(_checkpoint_from_row(conn, row) for row in leftover)
+    seen: set[int] = set()
     for checkpoint in checkpoints:
         _assert_checkpoint_matches_binding(checkpoint, binding)
+        if checkpoint.range_id in seen:
+            raise MalformedCheckpointState(
+                f"target {canonical} has duplicate range_id {checkpoint.range_id}"
+            )
+        seen.add(checkpoint.range_id)
     return checkpoints
 
 
@@ -251,12 +276,12 @@ def replace_checkpoint(
 ) -> None:
     """Insert or replace one range checkpoint for the active binding."""
     _require_compatible_schema(conn)
-    validated = _validate_checkpoint(checkpoint)
+    validated = _validate_checkpoint(conn, checkpoint)
     binding = _require_binding(conn, validated.target_table)
     _assert_checkpoint_matches_binding(validated, binding)
     conn.execute(
         f"""
-        DELETE FROM {_RANGES}
+        DELETE FROM {_ranges_table(conn)}
         WHERE job_id = ? AND source_table = ? AND target_table = ? AND range_id = ?
         """,
         [
@@ -268,7 +293,7 @@ def replace_checkpoint(
     )
     conn.execute(
         f"""
-        INSERT INTO {_RANGES} (
+        INSERT INTO {_ranges_table(conn)} (
             job_id, source_table, target_table, scope_version,
             range_id, source_sha256, source_count
         )
@@ -291,11 +316,11 @@ def retire_range(
 ) -> None:
     """Retire one previously populated range for the active binding."""
     _require_compatible_schema(conn)
-    binding = _require_binding(conn, canonical_target_table(target_table))
+    binding = _require_binding(conn, target_table)
     bucket = _require_range_id(range_id)
     conn.execute(
         f"""
-        DELETE FROM {_RANGES}
+        DELETE FROM {_ranges_table(conn)}
         WHERE job_id = ? AND source_table = ? AND target_table = ? AND range_id = ?
         """,
         [binding.job_id, binding.source_table, binding.target_table, bucket],
@@ -314,13 +339,13 @@ def invalidate_range(
     _require_compatible_schema(conn)
     conn.execute(
         f"""
-        DELETE FROM {_RANGES}
+        DELETE FROM {_ranges_table(conn)}
         WHERE job_id = ? AND source_table = ? AND target_table = ? AND range_id = ?
         """,
         [
             _require_identity(job_id, "job_id"),
             canonical_source_table(source_table),
-            canonical_target_table(target_table),
+            resolve_target_table(conn, target_table),
             _require_range_id(range_id),
         ],
     )
@@ -337,13 +362,13 @@ def invalidate_table(
     _require_compatible_schema(conn)
     conn.execute(
         f"""
-        DELETE FROM {_RANGES}
+        DELETE FROM {_ranges_table(conn)}
         WHERE job_id = ? AND source_table = ? AND target_table = ?
         """,
         [
             _require_identity(job_id, "job_id"),
             canonical_source_table(source_table),
-            canonical_target_table(target_table),
+            resolve_target_table(conn, target_table),
         ],
     )
 
@@ -352,8 +377,8 @@ def invalidate_job(conn: duckdb.DuckDBPyConnection, *, job_id: str) -> None:
     """Explicitly invalidate every checkpoint and binding for one job."""
     _require_compatible_schema(conn)
     identity = _require_identity(job_id, "job_id")
-    conn.execute(f"DELETE FROM {_RANGES} WHERE job_id = ?", [identity])
-    conn.execute(f"DELETE FROM {_BINDINGS} WHERE job_id = ?", [identity])
+    conn.execute(f"DELETE FROM {_ranges_table(conn)} WHERE job_id = ?", [identity])
+    conn.execute(f"DELETE FROM {_bindings_table(conn)} WHERE job_id = ?", [identity])
 
 
 def invalidate_progress(
@@ -361,72 +386,253 @@ def invalidate_progress(
 ) -> None:
     """Clear saved ranges after a target restore, truncation or replacement."""
     _require_compatible_schema(conn)
-    canonical = canonical_target_table(target_table)
-    conn.execute(f"DELETE FROM {_RANGES} WHERE target_table = ?", [canonical])
+    canonical = resolve_target_table(conn, target_table)
+    conn.execute(
+        f"DELETE FROM {_ranges_table(conn)} WHERE target_table = ?",
+        [canonical],
+    )
+
+
+def _local_catalog(conn: duckdb.DuckDBPyConnection) -> str:
+    current = conn.execute("SELECT current_database()").fetchone()
+    if current is None or type(current[0]) is not str or not current[0]:
+        raise MalformedCheckpointState("destination catalog is unavailable")
+    catalog = current[0]
+    if _ascii_lower(catalog) in _RESERVED_CATALOGS:
+        raise InvalidCheckpointValue(
+            f"destination catalog {catalog!r} is not a persistent local file"
+        )
+    rows = conn.execute(
+        """
+        SELECT database_name, path, internal, type
+        FROM duckdb_databases()
+        WHERE database_name = ?
+        """,
+        [catalog],
+    ).fetchall()
+    if len(rows) != 1:
+        raise MalformedCheckpointState(
+            f"destination catalog {catalog!r} is not uniquely identifiable"
+        )
+    _name, path, internal, db_type = rows[0]
+    if internal or db_type != "duckdb" or not path:
+        raise InvalidCheckpointValue(
+            "checkpoint storage requires one persistent local DuckDB file"
+        )
+    return _ascii_lower(catalog)
+
+
+def _parse_target_name(
+    conn: duckdb.DuckDBPyConnection, name: str
+) -> tuple[str, str, str]:
+    local = _local_catalog(conn)
+    parts = _parse_qualified_name(name)
+    if len(parts) == 1:
+        catalog, schema, table = local, "main", parts[0][0]
+    elif len(parts) == 2:
+        catalog, schema, table = local, parts[0][0], parts[1][0]
+    elif len(parts) == 3:
+        catalog, schema, table = parts[0][0], parts[1][0], parts[2][0]
+        if _ascii_lower(catalog) != local:
+            raise InvalidCheckpointValue(
+                f"target catalog {catalog!r} is not the persistent local catalog"
+            )
+        catalog = local
+    else:
+        raise InvalidCheckpointValue(
+            f"target table {name!r} must be a local DuckDB table name"
+        )
+    schema_key = _ascii_lower(schema)
+    table_key = _ascii_lower(table)
+    if schema_key in _RESERVED_CATALOGS:
+        raise InvalidCheckpointValue(
+            f"target schema {schema!r} is not a persistent local schema"
+        )
+    return local, schema_key, table_key
+
+
+def _require_present_target(
+    conn: duckdb.DuckDBPyConnection, target_table: str
+) -> str:
+    canonical = resolve_target_table(conn, target_table)
+    if not target_table_exists(conn, canonical):
+        raise MissingTargetError(
+            f"persistent local target {canonical} is absent; "
+            "saved progress cannot be reused"
+        )
+    return canonical
+
+
+def _persistent_table(
+    conn: duckdb.DuckDBPyConnection,
+    catalog: str,
+    schema: str,
+    table: str,
+) -> tuple[str, str, str] | None:
+    rows = conn.execute(
+        """
+        SELECT database_name, schema_name, table_name, temporary, internal
+        FROM duckdb_tables()
+        """
+    ).fetchall()
+    matches = [
+        (database_name, schema_name, table_name)
+        for database_name, schema_name, table_name, temporary, internal in rows
+        if not internal
+        and not temporary
+        and _ascii_lower(str(database_name)) == catalog
+        and _ascii_lower(str(schema_name)) == schema
+        and _ascii_lower(str(table_name)) == table
+    ]
+    if len(matches) > 1:
+        raise MalformedCheckpointState(
+            f"target {catalog}.{schema}.{table} matches multiple persistent tables"
+        )
+    if not matches:
+        return None
+    return matches[0]
+
+
+def _bindings_table(conn: duckdb.DuckDBPyConnection) -> str:
+    return f"{_qualify(_local_catalog(conn), _SCHEMA)}.target_bindings"
+
+
+def _ranges_table(conn: duckdb.DuckDBPyConnection) -> str:
+    return f"{_qualify(_local_catalog(conn), _SCHEMA)}.source_ranges"
 
 
 def _require_compatible_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    tables = {
-        row[0]
-        for row in conn.execute(
-            """
-            SELECT table_name
-            FROM duckdb_tables()
-            WHERE schema_name = ? AND NOT internal
-            """,
-            [_SCHEMA],
-        ).fetchall()
-    }
+    catalog = _local_catalog(conn)
+    tables: dict[str, bool] = {}
+    for name, temporary, has_pk, database_name, schema_name in conn.execute(
+        """
+        SELECT table_name, temporary, has_primary_key, database_name, schema_name
+        FROM duckdb_tables()
+        WHERE NOT internal
+        """
+    ).fetchall():
+        if temporary:
+            continue
+        if _ascii_lower(str(database_name)) != catalog:
+            continue
+        if _ascii_lower(str(schema_name)) != _SCHEMA:
+            continue
+        tables[_ascii_lower(str(name))] = bool(has_pk)
     if "target_bindings" not in tables or "source_ranges" not in tables:
         raise MalformedCheckpointState(
             "checkpoint schema is missing; initialize metadata before use"
         )
-    _require_columns(conn, "target_bindings", _BINDING_COLUMNS)
-    _require_columns(conn, "source_ranges", _RANGE_COLUMNS)
+    if not tables["target_bindings"] or not tables["source_ranges"]:
+        raise MalformedCheckpointState(
+            "checkpoint metadata tables must keep their primary keys"
+        )
+    _require_table_shape(
+        conn,
+        catalog,
+        "target_bindings",
+        _BINDING_COLUMNS,
+        _BINDING_PK,
+    )
+    _require_table_shape(
+        conn,
+        catalog,
+        "source_ranges",
+        _RANGE_COLUMNS,
+        _RANGE_PK,
+    )
 
 
-def _require_columns(
+def _require_table_shape(
     conn: duckdb.DuckDBPyConnection,
+    catalog: str,
     table_name: str,
-    expected: tuple[str, ...],
+    expected_columns: tuple[tuple[str, str], ...],
+    expected_pk: tuple[str, ...],
 ) -> None:
     rows = conn.execute(
         """
-        SELECT column_name
+        SELECT column_name, data_type, is_nullable
         FROM information_schema.columns
-        WHERE table_schema = ? AND table_name = ?
+        WHERE table_catalog = ? AND table_schema = ? AND table_name = ?
         ORDER BY ordinal_position
         """,
-        [_SCHEMA, table_name],
+        [catalog, _SCHEMA, table_name],
     ).fetchall()
-    actual = tuple(row[0] for row in rows)
+    if not rows:
+        # information_schema may preserve catalog case from creation.
+        rows = [
+            row[1:]
+            for row in conn.execute(
+                """
+                SELECT table_catalog, column_name, data_type, is_nullable,
+                       table_schema, table_name
+                FROM information_schema.columns
+                ORDER BY ordinal_position
+                """
+            ).fetchall()
+            if _ascii_lower(str(row[0])) == catalog
+            and _ascii_lower(str(row[4])) == _SCHEMA
+            and _ascii_lower(str(row[5])) == table_name
+        ]
+    actual = tuple(
+        (_ascii_lower(str(name)), str(data_type).upper(), str(nullable).upper())
+        for name, data_type, nullable in rows
+    )
+    expected = tuple(
+        (name, data_type, "NO") for name, data_type in expected_columns
+    )
     if actual != expected:
         raise MalformedCheckpointState(
-            f"tollipon.{table_name} has incompatible columns {actual!r}"
+            f"tollipon.{table_name} has incompatible columns or types {actual!r}"
+        )
+    pk_rows = conn.execute(
+        """
+        SELECT constraint_column_names, database_name, schema_name, table_name
+        FROM duckdb_constraints()
+        WHERE constraint_type = 'PRIMARY KEY'
+        """
+    ).fetchall()
+    pk_matches = [
+        tuple(_ascii_lower(str(col)) for col in columns)
+        for columns, database_name, schema_name, found_table in pk_rows
+        if _ascii_lower(str(database_name)) == catalog
+        and _ascii_lower(str(schema_name)) == _SCHEMA
+        and _ascii_lower(str(found_table)) == table_name
+    ]
+    if pk_matches != [expected_pk]:
+        raise MalformedCheckpointState(
+            f"tollipon.{table_name} has incompatible primary key {pk_matches!r}"
         )
 
 
 def _require_binding(
     conn: duckdb.DuckDBPyConnection, target_table: str
 ) -> TargetBinding:
-    binding = load_binding(conn, target_table)
+    canonical = _require_present_target(conn, target_table)
+    binding = load_binding(conn, canonical)
     if binding is None:
-        leftover = _load_range_rows(conn, canonical_target_table(target_table))
+        leftover = _load_range_rows(conn, canonical)
         if leftover:
             raise MalformedCheckpointState(
-                f"target {target_table} has checkpoints without an active binding"
+                f"target {canonical} has checkpoints without an active binding"
             )
-        raise MissingBindingError(
-            f"target {canonical_target_table(target_table)} has no active binding"
-        )
+        raise MissingBindingError(f"target {canonical} has no active binding")
     return binding
 
 
 def _assert_ranges_match_binding(
     conn: duckdb.DuckDBPyConnection, binding: TargetBinding
 ) -> None:
+    seen: set[int] = set()
     for row in _load_range_rows(conn, binding.target_table):
-        _assert_checkpoint_matches_binding(_checkpoint_from_row(row), binding)
+        checkpoint = _checkpoint_from_row(conn, row)
+        _assert_checkpoint_matches_binding(checkpoint, binding)
+        if checkpoint.range_id in seen:
+            raise MalformedCheckpointState(
+                f"target {binding.target_table} has duplicate range_id "
+                f"{checkpoint.range_id}"
+            )
+        seen.add(checkpoint.range_id)
 
 
 def _assert_checkpoint_matches_binding(
@@ -450,7 +656,7 @@ def _load_range_rows(
         f"""
         SELECT job_id, source_table, target_table, scope_version,
                range_id, source_sha256, source_count
-        FROM {_RANGES}
+        FROM {_ranges_table(conn)}
         WHERE target_table = ?
         ORDER BY range_id
         """,
@@ -462,11 +668,11 @@ def _delete_target_metadata(
     conn: duckdb.DuckDBPyConnection, canonical_target: str
 ) -> None:
     conn.execute(
-        f"DELETE FROM {_RANGES} WHERE target_table = ?",
+        f"DELETE FROM {_ranges_table(conn)} WHERE target_table = ?",
         [canonical_target],
     )
     conn.execute(
-        f"DELETE FROM {_BINDINGS} WHERE target_table = ?",
+        f"DELETE FROM {_bindings_table(conn)} WHERE target_table = ?",
         [canonical_target],
     )
 
@@ -485,14 +691,14 @@ def _binding_from_row(
     )
     if binding.target_table != expected_target:
         raise MalformedCheckpointState("binding target identity is not canonical")
-    if canonical_target_table(binding.target_table) != binding.target_table:
-        raise MalformedCheckpointState("binding target identity is not canonical")
     if canonical_source_table(binding.source_table) != binding.source_table:
         raise MalformedCheckpointState("binding source identity is not canonical")
     return binding
 
 
-def _checkpoint_from_row(row: tuple[object, ...]) -> RangeCheckpoint:
+def _checkpoint_from_row(
+    conn: duckdb.DuckDBPyConnection, row: tuple[object, ...]
+) -> RangeCheckpoint:
     if len(row) != 7:
         raise MalformedCheckpointState("checkpoint row has an unexpected width")
     (
@@ -506,6 +712,7 @@ def _checkpoint_from_row(row: tuple[object, ...]) -> RangeCheckpoint:
     ) = row
     try:
         return _validate_checkpoint(
+            conn,
             RangeCheckpoint(
                 job_id=_require_stored_identity(job_id, "job_id"),
                 source_table=_require_stored_identity(source_table, "source_table"),
@@ -516,19 +723,21 @@ def _checkpoint_from_row(row: tuple[object, ...]) -> RangeCheckpoint:
                 range_id=_require_range_id(range_id),
                 source_sha256=_require_digest(source_sha256),
                 source_count=_require_count(source_count),
-            )
+            ),
         )
     except InvalidCheckpointValue as exc:
         raise MalformedCheckpointState(str(exc)) from exc
 
 
-def _validate_checkpoint(checkpoint: RangeCheckpoint) -> RangeCheckpoint:
+def _validate_checkpoint(
+    conn: duckdb.DuckDBPyConnection, checkpoint: RangeCheckpoint
+) -> RangeCheckpoint:
     if not isinstance(checkpoint, RangeCheckpoint):
         raise InvalidCheckpointValue("checkpoint must be a RangeCheckpoint")
     return RangeCheckpoint(
         job_id=_require_identity(checkpoint.job_id, "job_id"),
         source_table=canonical_source_table(checkpoint.source_table),
-        target_table=canonical_target_table(checkpoint.target_table),
+        target_table=resolve_target_table(conn, checkpoint.target_table),
         scope_version=_require_identity(checkpoint.scope_version, "scope_version"),
         range_id=_require_range_id(checkpoint.range_id),
         source_sha256=_require_digest(checkpoint.source_sha256),
@@ -603,57 +812,49 @@ def _reject_credentials(value: str, field: str) -> None:
         )
 
 
-def _split_table_name(name: str, *, default_schema: str) -> tuple[str, str]:
+def _parse_qualified_name(name: str) -> list[tuple[str, bool]]:
     text = _require_identity(name, "table name")
-    parts = _parse_qualified_name(text)
-    if len(parts) == 1:
-        return default_schema, parts[0]
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    raise InvalidCheckpointValue(
-        f"table name {name!r} must be schema-qualified or a single identifier"
-    )
-
-
-def _parse_qualified_name(name: str) -> list[str]:
-    parts: list[str] = []
+    parts: list[tuple[str, bool]] = []
     index = 0
-    length = len(name)
+    length = len(text)
     while index < length:
-        if name[index] == '"':
+        quoted = text[index] == '"'
+        if quoted:
             index += 1
             chars: list[str] = []
             while index < length:
-                if name[index] == '"':
-                    if index + 1 < length and name[index + 1] == '"':
+                if text[index] == '"':
+                    if index + 1 < length and text[index + 1] == '"':
                         chars.append('"')
                         index += 2
                         continue
                     index += 1
                     break
-                chars.append(name[index])
+                chars.append(text[index])
                 index += 1
             else:
-                raise InvalidCheckpointValue(f"unterminated quoted identifier in {name!r}")
+                raise InvalidCheckpointValue(
+                    f"unterminated quoted identifier in {name!r}"
+                )
             ident = "".join(chars)
             if not ident:
                 raise InvalidCheckpointValue("quoted identifier must be non-empty")
-            parts.append(ident)
+            parts.append((ident, True))
         else:
             start = index
-            while index < length and name[index] != ".":
-                if name[index] in {'"', " ", "\t"}:
+            while index < length and text[index] != ".":
+                if text[index] in {'"', " ", "\t"}:
                     raise InvalidCheckpointValue(
                         f"invalid unquoted identifier in {name!r}"
                     )
                 index += 1
-            ident = name[start:index]
+            ident = text[start:index]
             if not ident:
                 raise InvalidCheckpointValue(f"empty identifier in {name!r}")
-            parts.append(ident)
+            parts.append((ident, False))
         if index == length:
             break
-        if name[index] != ".":
+        if text[index] != ".":
             raise InvalidCheckpointValue(f"invalid table name {name!r}")
         index += 1
         if index == length:
@@ -663,10 +864,24 @@ def _parse_qualified_name(name: str) -> list[str]:
     return parts
 
 
+def _fold_pg_ident(ident: str, quoted: bool) -> str:
+    return ident if quoted else ident.lower()
+
+
+def _ascii_lower(value: str) -> str:
+    return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in value)
+
+
 def _quote_ident(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
 
 
-def _unquote_canonical(canonical: str) -> tuple[str, str]:
-    schema, table = _parse_qualified_name(canonical)
-    return schema, table
+def _qualify(*parts: str) -> str:
+    return ".".join(_quote_ident(part) for part in parts)
+
+
+def _unquote_parts(canonical: str) -> tuple[str, str, str]:
+    parts = _parse_qualified_name(canonical)
+    if len(parts) != 3:
+        raise MalformedCheckpointState("canonical target identity must have three parts")
+    return parts[0][0], parts[1][0], parts[2][0]

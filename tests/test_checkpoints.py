@@ -12,10 +12,10 @@ from tollipon.checkpoints import (
     InvalidCheckpointValue,
     MalformedCheckpointState,
     MissingBindingError,
+    MissingTargetError,
     RangeCheckpoint,
     TargetBinding,
     canonical_source_table,
-    canonical_target_table,
     ensure_target_table,
     initialize_schema,
     invalidate_job,
@@ -25,6 +25,7 @@ from tollipon.checkpoints import (
     load_binding,
     load_checkpoints,
     replace_checkpoint,
+    resolve_target_table,
     retire_range,
     target_table_exists,
     transition_binding,
@@ -128,6 +129,14 @@ def _bind_and_store(
         conn.close()
 
 
+def _resolved(path: Path, target_table: str = _TARGET_USER) -> str:
+    conn = _reopen_readonly(path)
+    try:
+        return resolve_target_table(conn, target_table)
+    finally:
+        conn.close()
+
+
 def _read_binding(path: Path, target_table: str = _TARGET_USER) -> TargetBinding | None:
     conn = _reopen_readonly(path)
     try:
@@ -186,7 +195,7 @@ def test_reopen_round_trip_digest_count_and_signed_bucket(tmp_path: Path) -> Non
     binding = _read_binding(path)
     loaded = _read_checkpoints(path)
     assert binding == TargetBinding(
-        target_table=canonical_target_table(_TARGET_USER),
+        target_table=_resolved(path),
         job_id=_JOB_A,
         source_table=canonical_source_table(_SOURCE_USER),
         scope_version=_SCOPE_A,
@@ -195,7 +204,7 @@ def test_reopen_round_trip_digest_count_and_signed_bucket(tmp_path: Path) -> Non
         RangeCheckpoint(
             job_id=_JOB_A,
             source_table=canonical_source_table(_SOURCE_USER),
-            target_table=canonical_target_table(_TARGET_USER),
+            target_table=_resolved(path),
             scope_version=_SCOPE_A,
             range_id=item.range_id,
             source_sha256=item.source_sha256,
@@ -595,7 +604,7 @@ def test_empty_source_binding_persists_with_zero_ranges(tmp_path: Path) -> None:
 
     binding = _read_binding(path)
     assert binding == TargetBinding(
-        target_table=canonical_target_table(_TARGET_USER),
+        target_table=_resolved(path),
         job_id=_JOB_A,
         source_table=canonical_source_table(_SOURCE_USER),
         scope_version=_SCOPE_A,
@@ -616,7 +625,7 @@ def test_missing_binding_recovery_does_not_reuse_leftover_checkpoints(
         conn.begin()
         conn.execute(
             "DELETE FROM tollipon.target_bindings WHERE target_table = ?",
-            [canonical_target_table(_TARGET_USER)],
+            [resolve_target_table(conn, _TARGET_USER)],
         )
         conn.commit()
     finally:
@@ -928,3 +937,338 @@ def test_retire_and_invalidate_by_range_table_and_job(tmp_path: Path) -> None:
     with pytest.raises(MissingBindingError):
         _read_checkpoints(path, _TARGET_OTHER)
     assert _read_binding(path, _TARGET_USER) is not None
+
+
+def test_case_and_quote_aliases_share_one_target_binding(tmp_path: Path) -> None:
+    path = tmp_path / "replica.duckdb"
+    _bootstrap_file(path)
+    original = _checkpoint(digest_seed=1, source_count=2)
+    conn = _open(path)
+    try:
+        conn.begin()
+        initialize_schema(conn)
+        first = transition_binding(
+            conn,
+            target_table="main.user",
+            job_id=_JOB_A,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_A,
+        )
+        replace_checkpoint(
+            conn,
+            _checkpoint(target_table="main.user", digest_seed=1, source_count=2),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    aliases = ('MAIN.USER', '"main"."user"', '"MAIN"."USER"', "user")
+    resolved = {_resolved(path, alias) for alias in ("main.user", *aliases)}
+    assert len(resolved) == 1
+    assert _read_checkpoints(path, "MAIN.USER")[0].source_sha256 == original.source_sha256
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        switched = transition_binding(
+            conn,
+            target_table="MAIN.USER",
+            job_id=_JOB_B,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_A,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert switched.target_table == first.target_table
+    assert _read_binding(path, '"main"."USER"') == switched
+    assert _read_checkpoints(path, "main.user") == ()
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        restored = transition_binding(
+            conn,
+            target_table='"MAIN"."USER"',
+            job_id=_JOB_A,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_A,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert restored.target_table == first.target_table
+    assert restored.job_id == _JOB_A
+    loaded = _read_checkpoints(path, "user")
+    assert loaded == ()
+    conn = _reopen_readonly(path)
+    try:
+        rows = conn.execute(
+            "SELECT target_table, job_id FROM tollipon.target_bindings"
+        ).fetchall()
+        leftover = conn.execute(
+            "SELECT COUNT(*) FROM tollipon.source_ranges"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert rows == [(first.target_table, _JOB_A)]
+    assert leftover == (0,)
+
+
+def test_quoted_source_names_are_not_case_folded(tmp_path: Path) -> None:
+    assert canonical_source_table('public."User"') == '"public"."User"'
+    assert canonical_source_table("public.User") == '"public"."user"'
+    assert canonical_source_table('public."User"') != canonical_source_table(
+        "public.User"
+    )
+
+    path = tmp_path / "replica.duckdb"
+    _bootstrap_file(path)
+    conn = _open(path)
+    try:
+        conn.begin()
+        initialize_schema(conn)
+        quoted = transition_binding(
+            conn,
+            target_table=_TARGET_USER,
+            job_id=_JOB_A,
+            source_table='public."User"',
+            scope_version=_SCOPE_A,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert quoted.source_table == '"public"."User"'
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        folded = transition_binding(
+            conn,
+            target_table=_TARGET_USER,
+            job_id=_JOB_A,
+            source_table="public.User",
+            scope_version=_SCOPE_A,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert folded.source_table == '"public"."user"'
+    assert folded.source_table != quoted.source_table
+    assert _read_checkpoints(path) == ()
+
+
+def test_drop_reopen_does_not_return_reusable_progress(tmp_path: Path) -> None:
+    path = tmp_path / "replica.duckdb"
+    _bootstrap_file(path)
+    _bind_and_store(path, checkpoints=(_checkpoint(digest_seed=4),))
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        conn.execute('DROP TABLE "user"')
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = _reopen_readonly(path)
+    try:
+        assert not target_table_exists(conn, _TARGET_USER)
+        with pytest.raises(MissingTargetError, match="absent"):
+            load_binding(conn, _TARGET_USER)
+        with pytest.raises(MissingTargetError, match="cannot be reused"):
+            load_checkpoints(conn, "MAIN.USER")
+        leftover = conn.execute(
+            "SELECT COUNT(*) FROM tollipon.source_ranges"
+        ).fetchone()
+        assert leftover == (1,)
+    finally:
+        conn.close()
+
+
+def test_temp_and_attached_decoys_do_not_hide_absent_local_target(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "replica.duckdb"
+    other = tmp_path / "other.duckdb"
+    _bootstrap_file(path)
+    _bind_and_store(path, checkpoints=(_checkpoint(digest_seed=5),))
+
+    other_conn = _open(other)
+    try:
+        other_conn.execute(_CREATE_USER_SQL)
+        other_conn.commit()
+    finally:
+        other_conn.close()
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        conn.execute('DROP TABLE "user"')
+        conn.execute('CREATE TEMP TABLE "user" (id BIGINT PRIMARY KEY)')
+        conn.execute(f"ATTACH '{other}' AS otherdb")
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = _open(path)
+    try:
+        conn.execute(f"ATTACH '{other}' AS otherdb")
+        conn.execute('CREATE TEMP TABLE "user" (id BIGINT PRIMARY KEY)')
+        assert not target_table_exists(conn, _TARGET_USER)
+        assert not target_table_exists(conn, "main.user")
+        with pytest.raises(MissingTargetError):
+            load_checkpoints(conn, _TARGET_USER)
+        with pytest.raises(InvalidCheckpointValue, match="not the persistent local"):
+            resolve_target_table(conn, 'otherdb.main."user"')
+        decoys = conn.execute(
+            """
+            SELECT database_name, temporary
+            FROM duckdb_tables()
+            WHERE table_name = 'user' AND NOT internal
+            ORDER BY database_name
+            """
+        ).fetchall()
+        assert ("otherdb", False) in decoys
+        assert ("temp", True) in decoys
+        assert all(name != path.stem or temporary for name, temporary in decoys)
+    finally:
+        conn.close()
+
+
+def test_other_schema_same_table_name_is_a_distinct_mapping(tmp_path: Path) -> None:
+    path = tmp_path / "replica.duckdb"
+    conn = _open(path)
+    try:
+        conn.begin()
+        initialize_schema(conn)
+        conn.execute(_CREATE_USER_SQL)
+        conn.execute("CREATE SCHEMA other")
+        conn.execute('CREATE TABLE other."user" (id BIGINT PRIMARY KEY)')
+        transition_binding(
+            conn,
+            target_table='main."user"',
+            job_id=_JOB_A,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_A,
+        )
+        transition_binding(
+            conn,
+            target_table='other."user"',
+            job_id=_JOB_B,
+            source_table=_SOURCE_USER,
+            scope_version=_SCOPE_B,
+        )
+        replace_checkpoint(conn, _checkpoint(target_table='main."user"', digest_seed=1))
+        replace_checkpoint(
+            conn,
+            _checkpoint(
+                job_id=_JOB_B,
+                target_table='other."user"',
+                scope_version=_SCOPE_B,
+                digest_seed=8,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    main_rows = _read_checkpoints(path, 'main."user"')
+    other_rows = _read_checkpoints(path, 'other."user"')
+    assert main_rows[0].source_sha256 == _digest(1)
+    assert other_rows[0].source_sha256 == _digest(8)
+    assert _resolved(path, 'main."user"') != _resolved(path, 'other."user"')
+
+
+def test_malformed_schema_and_duplicate_range_ids_fail_closed(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "replica.duckdb"
+    _bootstrap_file(path)
+    _bind_and_store(path, checkpoints=(_checkpoint(),))
+    canonical = _resolved(path)
+
+    conn = _open(path)
+    try:
+        conn.begin()
+        conn.execute("DROP TABLE tollipon.source_ranges")
+        conn.execute(
+            """
+            CREATE TABLE tollipon.source_ranges (
+                job_id VARCHAR NOT NULL,
+                source_table VARCHAR NOT NULL,
+                target_table VARCHAR NOT NULL,
+                scope_version VARCHAR NOT NULL,
+                range_id BIGINT NOT NULL,
+                source_sha256 BLOB NOT NULL,
+                source_count BIGINT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tollipon.source_ranges
+            VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                _JOB_A,
+                canonical_source_table(_SOURCE_USER),
+                canonical,
+                _SCOPE_A,
+                -1,
+                _digest(1),
+                2,
+                _JOB_A,
+                canonical_source_table(_SOURCE_USER),
+                canonical,
+                _SCOPE_A,
+                -1,
+                _digest(2),
+                3,
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = _reopen_readonly(path)
+    try:
+        with pytest.raises(MalformedCheckpointState, match="primary key"):
+            load_checkpoints(conn, _TARGET_USER)
+    finally:
+        conn.close()
+
+    path_types = tmp_path / "replica-types.duckdb"
+    _bootstrap_file(path_types)
+    _bind_and_store(path_types, checkpoints=(_checkpoint(),))
+    conn = _open(path_types)
+    try:
+        conn.begin()
+        conn.execute("DROP TABLE tollipon.source_ranges")
+        conn.execute(
+            """
+            CREATE TABLE tollipon.source_ranges (
+                job_id VARCHAR NOT NULL,
+                source_table VARCHAR NOT NULL,
+                target_table VARCHAR NOT NULL,
+                scope_version VARCHAR NOT NULL,
+                range_id BIGINT NOT NULL,
+                source_sha256 BLOB NOT NULL,
+                source_count VARCHAR NOT NULL,
+                PRIMARY KEY (job_id, source_table, target_table, range_id)
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    conn = _reopen_readonly(path_types)
+    try:
+        with pytest.raises(MalformedCheckpointState, match="incompatible columns"):
+            load_checkpoints(conn, _TARGET_USER)
+    finally:
+        conn.close()
+
+
