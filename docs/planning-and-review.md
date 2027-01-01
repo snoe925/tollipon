@@ -175,6 +175,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 
 - [T013 PR #28](https://github.com/snoe925/tollipon/pull/28) merged approved `3b46d38847bed1b8e837fbcab24067de467a3936` as `2d1599c5f55cc00c42976e80af3220be3bae097f`. [Main CI 53184805012](https://github.com/snoe925/tollipon/actions/runs/53184805012) all five succeeded; actual Python 3.13/3.14 job logs each 136 passed/1 expected sentinel skip/16 opt-in deselected, separate baseline test passed. Recovery milestone accepted subject to the tested fault-injection scope; no real process-kill test. Grok acknowledges only T004 remains before pause; no T014/T015/T016 started or authorized.
 
+### 2027-01-01 — T004 second review
+
+- [PR #29](https://github.com/snoe925/tollipon/pull/29) head `c72dda4be8a53a1ed6da4efc8db097bf78102206`: **changes required**, one remaining target schema race. Source mode, fixed advisory lock before source, payload failure and malformed UTF-16 handling and independent row oracle addressed. Advisory lock cannot exclude non-cooperating DDL; acquire existing relation lock before schema validation through commit and prove concurrent ALTER blocked plus next-run rejection of incompatible schema. Raw source byte validation duplicates text transfer in this correctness reference; document cost. [Review](https://github.com/snoe925/tollipon/pull/29#pullrequestreview-6585536722), Grok notified, no merge authorized. Owner pause remains binding.
+
 **Review checkpoint (implementation):** `2d1599c5f55cc00c42976e80af3220be3bae097f`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
