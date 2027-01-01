@@ -10,12 +10,13 @@ A table owner knows that corrections to last week's balances matter within minut
 from datetime import timedelta
 from tollipon.policies import ByDate, TablePolicy, Tier
 
-def account_policy(table, *, minutes=15):
+def account_policy(table, *, minutes=15, history_start=None):
     return TablePolicy(
         table=table,
         key=("ReferenceDate", "AccountId"),
         refresh=ByDate(
             column="ReferenceDate",
+            history_start=history_start,
             tiers=(
                 Tier(through_day=7, every=timedelta(minutes=minutes)),
                 Tier(through_day=30, every=timedelta(days=1)),
@@ -41,6 +42,30 @@ result = sync_table(source, target, **job)
 
 Preview is read-only, including when the file does not exist. It shows the proposed dates, reasons, limits and exclusions. Execution recomputes the plan under the writer lock against fresh state. A caller can use cron, a worker or an ordinary Python loop. One invocation does the work due at that time. A 15-minute goal requires sufficiently frequent calls and time to finish the work.
 
+### Limited test replicas
+
+By default the initial copy includes all available history. For a smaller test replica, choose the earliest `ReferenceDate` to include.
+
+```python
+from datetime import date
+
+test_policy = account_policy("AccountHistory", history_start=date(2026, 12, 3))
+```
+
+On 1 January 2027 this selects 30 calendar dates, including both endpoints. On 2 January it covers 31. The start stays fixed across runs. A rolling retention rule would be a separate feature.
+
+| Owner choice | Initial copy | Later runs |
+|---|---|---|
+| Omit `history_start` | All available history | Follow the refresh tiers. |
+| Supply `history_start` | Dates on or after the boundary | Apply tiers inside that scope. Earlier backfills stay excluded. |
+| Set the last tier's `every=None` | All dates allowed by the start date | Stop revisiting dates in that tier. Existing rows remain. |
+
+For a limited replica, preview and every result must show the boundary and partial coverage, even when there are no eligible rows. Report the excluded interval separately from unchecked, overdue or confirmed empty dates. Do not scan older rows just to count them. A sample message follows.
+
+> Limited history. Only rows dated 2026-12-03 or later are in scope. The number of earlier rows is unknown.
+
+Accept a Python `date` or `None`. Reject timestamps and a start after the frozen source date before any write. Optional JSON uses an ISO `YYYY-MM-DD` string or `null`. Omission and `None` mean the same thing. Bind the resolved start to the policy identity. Changing or removing it requires explicit rebootstrap in this experiment. Widening must visit newly included dates. Narrowing never deletes destination rows. Use a fresh destination if older rows must be absent.
+
 ### Optional JSON exchange
 
 ```python
@@ -64,13 +89,15 @@ These are example values. Accept strictly increasing nonnegative day bounds, one
 
 ### Planning one run
 
-1. **Seed.** Use a full initial copy, independent of the later daily quota. Freeze the source view and the run time. For the experiment, track dates from the first source date through today, including gaps. An initially empty table still records its completed bootstrap. Check for a new earlier minimum on later runs so backdated history enters the queue. For this fixture reject null and future dates before advancing progress. Never derive the boundary from the destination maximum.
+1. **Seed.** Freeze the source view and run time. Copy the full eligible interval independently of the later daily quota. With a cutoff, bind `ReferenceDate >= history_start` in source discovery, summaries and payload reads. Otherwise begin at the earliest source date. Track eligible dates through today, including gaps. Record completed bootstrap even when there are no eligible rows. Reject null and future source dates for this fixture. Never derive the boundary from the destination maximum.
 2. **Select.** Schedule never-checked units first within each tier. A checked unit is due at its saved source view time plus its interval. At equality it is due, after that it is overdue. Preserve an earlier outstanding deadline as a date changes tiers. After a complete recheck, use the tier at that check. Use the oldest deadline first with ascending date as the tie-breaker. Keep the recent and daily work independent of the historical quota.
 3. **Catch up.** On a change of day include each missed day's recent window. With previous completed source date P and current date D, the combined inclusive span starts at P + 1 day − 7 days and ends at D for the example. On a same-day run recheck only due dates. The first run after a long outage may need extra batches. Retain any unfinished dates and their original deadlines even if they age into a slower tier. Never advance the completed window past a gap.
 4. **Spread history across days.** After due history, spend remaining capacity on historical dates with the earliest future deadlines. Exclude dates already checked today. Count distinct completed historical dates against a persisted per-replica, per-table UTC day budget across all invocations. A retry of the same committed work cannot spend it twice. Report insufficient capacity and remaining backlog. Keep skipped work pending. A manual date replay is separately requested and cannot move the normal sweep past other dates.
 5. **Apply.** Restrict source queries to the selected dates before hashing or fetching rows. Only compare complete, stable units against their own saved source summaries. Commit each unit's rows, summary and completed check together. A complete matching summary can advance its check time without fetching payload or writing replica rows. Any failure preserves the last committed work. Report late and skipped work even if the current invocation succeeds.
 
-For 730 equally populated dates, eight recent dates cover about 1.1% of the rows. There are 23 daily dates and 699 historical dates. At 25 distinct historical dates per day, a fixed historical set needs 28 successful days to visit. At 20 it needs 35, so a 30-day target is infeasible at that rate. These counts describe eligibility. Actual source I/O depends on the execution plan and repeated visits. Measure it.
+Apply the lower bound before scheduling any work, including retries, catch-up and historical rotation. Reject a manual replay outside the scope. Check for earlier source minima only within eligible dates. Excluded dates create no checkpoints, deadlines or quota charges. They cannot block window completion.
+
+For 730 equally populated dates with no cutoff, eight recent dates cover about 1.1% of the rows. There are 23 daily dates and 699 historical dates. At 25 distinct historical dates per day, a fixed historical set needs 28 successful days to visit. At 20 it needs 35, so a 30-day target is infeasible at that rate. These counts describe eligibility. Actual source I/O depends on the execution plan and repeated visits. Measure it.
 
 ### Recovery and evidence
 
@@ -102,9 +129,12 @@ Use a fake clock and independently known rows. No sleeps or production hosts.
 
 | Setup | Expected evidence |
 |---|---|
+| Seed on 1 January 2027 with a 3 December 2026 start | Rows on 2 December are excluded. Rows on 3 December are included. Preview and sync report the same limit. No earlier payload or hash is requested. |
+| Only pre-cutoff rows exist, then an eligible row arrives | The first run records limited, empty coverage. A later run picks up the eligible row when due. Earlier inserts remain excluded across restart. |
+| The owner widens or removes the cutoff | Reject reuse of the old binding. A deliberate new bootstrap includes newly eligible history. Existing target-only rows survive. |
 | Check at 10:00 UTC for an age-2 date | Skip at 10:14:59, due at 10:15, overdue at 10:15:01 if still unchecked. |
 | A completed 31 December sweep, next run 14 January | The recent catch-up includes 25 December through 14 January, 21 dates, plus any other due work. |
-| A 120-day-old balance changes with no timestamp | A recent refresh leaves it alone. The historical check finds it. An excluded history policy warns it may remain stale. |
+| An eligible 120-day-old balance changes with no timestamp | A recent refresh leaves it alone. The historical check finds it. A disabled historical tier warns it may remain stale. |
 | Full quota at noon, another call at 15:00 | No extra historical quota. Due recent and daily dates still run. Reopening the file preserves the limit. |
 | A date disappears, another was outside the query and a third read fails | Only a confirmed empty unit can retire its digest. No replica rows are deleted. Interrupted work remains due. |
 | Failure before commit and lost acknowledgment after commit | Reopen, compare independent rows and progress, retry without skipping or charging a date twice. |
