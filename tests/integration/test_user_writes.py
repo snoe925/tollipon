@@ -28,6 +28,29 @@ _ADA: tuple[int, str, str | None, bool] = (
     "Ada O'Neil",
     True,
 )
+_SAME_DATA_REWRITE_SQL = (
+    'CREATE OR REPLACE TABLE "user" AS '
+    'SELECT id, email, display_name, active FROM "user"'
+)
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+_ALLOWED_NON_MUTATING_SQL = frozenset(
+    {
+        _normalize_sql(users_mod._CREATE_TARGET_SQL),
+        _normalize_sql(users_mod._SELECT_TARGET_SQL),
+    }
+)
+_ALLOWED_ROW_WRITE_SQL = frozenset(
+    {
+        _normalize_sql(users_mod._INSERT_SQL),
+        _normalize_sql(users_mod._UPDATE_SQL),
+    }
+)
+_ALLOWED_CONNECTION_METHODS = frozenset({"begin", "commit", "rollback", "close"})
 
 
 def _reopen_target_rows(path: Path) -> tuple[tuple[object, ...], ...]:
@@ -56,11 +79,6 @@ def _delete_source_user(conn: psycopg.Connection, user_id: int) -> None:
     conn.commit()
 
 
-def _is_row_write(sql: str) -> bool:
-    head = sql.lstrip().split(None, 1)[0].upper()
-    return head in {"INSERT", "UPDATE", "DELETE"}
-
-
 def _written_ids(statements: list[tuple[str, object]]) -> tuple[int, ...]:
     ids: list[int] = []
     for sql, params in statements:
@@ -70,27 +88,60 @@ def _written_ids(statements: list[tuple[str, object]]) -> tuple[int, ...]:
             ids.append(int(params[0]))
         elif head == "UPDATE":
             ids.append(int(params[-1]))
-        elif head == "DELETE":
-            ids.append(int(params[0] if params else -1))
+        else:
+            raise AssertionError(f"unexpected recorded write SQL: {sql!r}")
     return tuple(ids)
 
 
+class UnexpectedDestinationMutation(AssertionError):
+    """Raised when the destination spy sees SQL or an API outside the baseline."""
+
+
 class _RecordingConnection:
-    """Forward DuckDB calls and record destination INSERT/UPDATE/DELETE."""
+    """Fail closed on unexpected destination mutation APIs and SQL."""
 
     def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
         self._conn = conn
         self.row_writes: list[tuple[str, object]] = []
+        self.unexpected_mutations: list[tuple[str, object]] = []
 
     def execute(self, query: str, parameters: object = None) -> object:
-        if _is_row_write(query):
+        normalized = _normalize_sql(query)
+        if normalized in _ALLOWED_ROW_WRITE_SQL:
             self.row_writes.append((query, parameters))
+        elif normalized not in _ALLOWED_NON_MUTATING_SQL:
+            self.unexpected_mutations.append((query, parameters))
+            raise UnexpectedDestinationMutation(
+                f"unexpected destination SQL during sync: {query!r}"
+            )
         if parameters is None:
             return self._conn.execute(query)
         return self._conn.execute(query, parameters)
 
+    def executemany(self, query: str, parameters: object = None) -> object:
+        self.unexpected_mutations.append((query, parameters))
+        raise UnexpectedDestinationMutation(
+            f"unexpected destination executemany during sync: {query!r}"
+        )
+
+    def begin(self) -> object:
+        return self._conn.begin()
+
+    def commit(self) -> object:
+        return self._conn.commit()
+
+    def rollback(self) -> object:
+        return self._conn.rollback()
+
+    def close(self) -> object:
+        return self._conn.close()
+
     def __getattr__(self, name: str) -> object:
-        return getattr(self._conn, name)
+        if name in _ALLOWED_CONNECTION_METHODS:
+            return getattr(self._conn, name)
+        raise UnexpectedDestinationMutation(
+            f"unexpected destination connection API during sync: {name}"
+        )
 
 
 @dataclass
@@ -148,6 +199,12 @@ class WriterSpy:
             writes.extend(conn.row_writes)
         return writes
 
+    def unexpected_mutations(self) -> list[tuple[str, object]]:
+        mutations: list[tuple[str, object]] = []
+        for conn in self.connections:
+            mutations.extend(conn.unexpected_mutations)
+        return mutations
+
 
 @pytest.fixture
 def writer_spy(monkeypatch: pytest.MonkeyPatch) -> Iterator[WriterSpy]:
@@ -177,6 +234,7 @@ def test_writer_records_inserted_ids_on_initial_sync(
         sql.lstrip().upper().startswith("INSERT")
         for sql, _ in call.executed_writes
     )
+    assert writer_spy.unexpected_mutations() == []
     rows = _reopen_target_rows(target)
     _assert_typed_rows(rows)
     assert rows == _SEED_BY_ID
@@ -203,6 +261,7 @@ def test_writer_records_inserted_and_updated_ids_on_mutation(
     assert written == (9, -7)
     heads = [sql.lstrip().split(None, 1)[0].upper() for sql, _ in call.executed_writes]
     assert heads == ["INSERT", "UPDATE"]
+    assert writer_spy.unexpected_mutations() == []
     rows = _reopen_target_rows(target)
     _assert_typed_rows(rows)
     assert rows == _AFTER_CHANGE_BY_ID
@@ -231,6 +290,7 @@ def test_unchanged_replay_executes_zero_row_writes(
     assert call.update_ids == ()
     assert call.executed_writes == ()
     assert writer_spy.destination_writes() == writes_before_replay
+    assert writer_spy.unexpected_mutations() == []
     rows = _reopen_target_rows(target)
     _assert_typed_rows(rows)
     assert rows == snapshot
@@ -260,6 +320,7 @@ def test_destination_only_key_remains_untouched(
     assert call.update_ids == ()
     assert call.executed_writes == ()
     assert writer_spy.destination_writes() == writes_before_drift
+    assert writer_spy.unexpected_mutations() == []
     rows = _reopen_target_rows(target)
     _assert_typed_rows(rows)
     assert rows == snapshot
@@ -277,3 +338,39 @@ def test_destination_only_key_remains_untouched(
     _assert_typed_rows(replay_rows)
     assert replay_rows == snapshot
     assert next(row for row in replay_rows if row[0] == 42) == _ADA
+
+
+def test_spy_rejects_same_data_table_rewrite_on_replay(
+    pg_source: psycopg.Connection,
+    tmp_path: Path,
+    writer_spy: WriterSpy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-data CREATE OR REPLACE rewrite must fail even if counts stay zero."""
+    target = tmp_path / "replica.duckdb"
+    seed(pg_source)
+    sync_users(pg_source, target)
+    mutate(pg_source)
+    sync_users(pg_source, target)
+    snapshot = _reopen_target_rows(target)
+    assert snapshot == _AFTER_CHANGE_BY_ID
+
+    def rewriting_writer(
+        conn: duckdb.DuckDBPyConnection,
+        inserts: list[users_mod.UserRow],
+        updates: list[users_mod.UserRow],
+    ) -> None:
+        conn.execute(_SAME_DATA_REWRITE_SQL)
+        writer_spy(conn, inserts, updates)
+
+    monkeypatch.setattr(users_mod, "_write_user_rows", rewriting_writer)
+
+    with pytest.raises(
+        UnexpectedDestinationMutation, match="CREATE OR REPLACE TABLE"
+    ):
+        sync_users(pg_source, target)
+
+    assert writer_spy.unexpected_mutations() == [(_SAME_DATA_REWRITE_SQL, None)]
+    rows = _reopen_target_rows(target)
+    _assert_typed_rows(rows)
+    assert rows == snapshot
