@@ -4,7 +4,7 @@ The [one-way decision](decisions/0001-one-way-replication.md) applies to every s
 
 ## First milestone — exact full scan
 
-Keep the [user acceptance test](user-sync.md) small. In `src/tollipon/users.py`, expose `sync_users(source, target)` and immutable `SyncResult(inserted, updated, unchanged, destination_only)` with integer counts. The caller owns the open psycopg connection. The function owns the DuckDB connection to a `pathlib.Path`.
+Keep the [user acceptance test](user-sync.md) small. In `src/tollipon/users.py`, expose `sync_users(source, target)` and immutable `SyncResult(inserted, updated, unchanged, destination_only)` with integer counts. The caller owns the open psycopg connection and must present it idle (no active transaction). Reject a non-idle source before issuing SQL or touching the destination; never commit or roll back caller-owned work or replicate uncommitted changes. The function owns only the transaction it opens for the source scan and restores any connection settings it changes. The function owns the DuckDB connection to a `pathlib.Path`.
 
 For this baseline read both tables in numeric key order, compare complete typed tuples in memory and count destination-only keys. Create the target if absent. Use bound values to insert missing keys and update only changed rows. Preserve extras. Use one writer and one transaction for the entire table. Roll back and propagate errors. Close DuckDB on every path.
 
