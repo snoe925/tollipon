@@ -33,18 +33,22 @@ See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoi
 ```sh
 git clone https://github.com/snoe925/tollipon.git
 cd tollipon
-uv sync
 uv run python -m pytest
 ```
 
-The default command is `uv run python -m pytest`. It collects the integration suite, including `tests/integration/test_user_sync.py::test_user_sync`. Pytest starts PostgreSQL in Docker. DuckDB runs in the test process. No Compose file, credentials, environment file or marker selection is required.
+The default command is `uv run python -m pytest`. After clone and uv setup, that is the only project command required. It collects the integration suite, including `tests/integration/test_user_sync.py::test_user_sync`. Pytest starts PostgreSQL in Docker. DuckDB runs in the test process. No Compose file, credentials, environment file, separate sync step or marker selection is required.
 
-Locked install and lint, as CI runs them:
+The repository pins Python 3.13 in `.python-version`. To run the same command on Python 3.14:
+
+```sh
+UV_PYTHON=3.14 uv run python -m pytest
+```
+
+CI also keeps locked install and lint as separate checks:
 
 ```sh
 uv sync --locked --all-groups
 uv run ruff check
-uv run python -m pytest
 ```
 
 ### Missing Docker

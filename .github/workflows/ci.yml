@@ -24,22 +24,31 @@ jobs:
         run: |
           echo "hostname=$(hostname)"
           echo "runner=${RUNNER_NAME:-unknown}"
+          echo "UV_PYTHON=${UV_PYTHON:-}"
           uname -a
           uv --version
           docker version
           git rev-parse HEAD
           git status --porcelain
           git status
-      - name: Install dependencies
+      - name: Install locked dependencies
         run: uv sync --locked --all-groups
       - name: Lint
         run: uv run ruff check
-      - name: Collect tests
-        run: |
-          uv run python -m pytest --collect-only -q | tee "${RUNNER_TEMP}/collect.txt"
-          grep -F "tests/integration/test_user_sync.py::test_user_sync" "${RUNNER_TEMP}/collect.txt"
       - name: Test
-        run: uv run python -m pytest
+        run: |
+          set -o pipefail
+          uv run python -m pytest | tee "${RUNNER_TEMP}/pytest.txt"
+          grep -F "platform linux -- Python ${{ matrix.python-version }}." "${RUNNER_TEMP}/pytest.txt"
+          uv run python --version | tee "${RUNNER_TEMP}/python-version.txt"
+          grep -E "Python ${{ matrix.python-version }}\\." "${RUNNER_TEMP}/python-version.txt"
+          uv run python -m pytest tests/integration/test_user_sync.py::test_user_sync -vv | tee "${RUNNER_TEMP}/test_user_sync.txt"
+          grep -F "tests/integration/test_user_sync.py::test_user_sync PASSED" "${RUNNER_TEMP}/test_user_sync.txt"
+          git status --porcelain
+          git status
+          test -z "$(git status --porcelain)"
+          git diff --exit-code
+          git diff --exit-code -- uv.lock
 
   fresh-clone:
     name: Fresh clone Python ${{ matrix.python-version }}
@@ -76,24 +85,33 @@ jobs:
         run: |
           echo "hostname=$(hostname)"
           echo "runner=${RUNNER_NAME:-unknown}"
+          echo "UV_PYTHON=${UV_PYTHON:-}"
           uname -a
           uv --version
           docker version
           git rev-parse HEAD
           git status --porcelain
           git status
-      - name: Documented fresh-clone commands
+      - name: Documented default command
         working-directory: tollipon
+        env:
+          UV_PYTHON: ${{ matrix.python-version }}
         run: |
+          set -o pipefail
           start=$(date +%s)
-          uv sync
-          uv run python -m pytest --collect-only -q | tee "${RUNNER_TEMP}/collect.txt"
-          grep -F "tests/integration/test_user_sync.py::test_user_sync" "${RUNNER_TEMP}/collect.txt"
-          uv run python -m pytest
+          uv run python -m pytest | tee "${RUNNER_TEMP}/pytest.txt"
           end=$(date +%s)
           echo "elapsed_seconds=$((end - start))"
+          grep -F "platform linux -- Python ${{ matrix.python-version }}." "${RUNNER_TEMP}/pytest.txt"
+          uv run python --version | tee "${RUNNER_TEMP}/python-version.txt"
+          grep -E "Python ${{ matrix.python-version }}\\." "${RUNNER_TEMP}/python-version.txt"
+          uv run python -m pytest tests/integration/test_user_sync.py::test_user_sync -vv | tee "${RUNNER_TEMP}/test_user_sync.txt"
+          grep -F "tests/integration/test_user_sync.py::test_user_sync PASSED" "${RUNNER_TEMP}/test_user_sync.txt"
           git status --porcelain
           git status
+          test -z "$(git status --porcelain)"
+          git diff --exit-code
+          git diff --exit-code -- uv.lock
 
   missing-docker:
     name: Missing Docker
