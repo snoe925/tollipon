@@ -118,6 +118,11 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [PR #23](https://github.com/snoe925/tollipon/pull/23) head `007e8166c35b4c1ab666eb6cc0a94bdf9f23e844`: **changes required**. Real SQL Server 2022/pymssql values and version reports promising; partial provisioning can lose references to open connections, inspect-name/remove-name can race with replacement, and unowned decoy startup failure may trigger bare-name cleanup. Requested immediate connection ownership registration, verified immutable-ID cleanup, credential-bearing error regressions/sanitized output, bounded Docker helpers and integration marker.
 - Grok notified; exact revised-head CI plus real opt-in tests on both Python versions required. No merge authorized.
 
+### 2027-01-01 — T010 and T011 revisions
+
+- [T010 PR #21](https://github.com/snoe925/tollipon/pull/21) head `7195bbbce74b66d7ab14eeef860e16a012014e00`: initial catalog/alias/schema issues addressed, but storing dynamic filename-derived catalog names in durable keys can resurrect stale checkpoints after a file rename/job switch/rename back. Request file-relative schema+table keys, catalog qualification only for operations, real rename regression; no merge authorized.
+- [T011 PR #22](https://github.com/snoe925/tollipon/pull/22) head `10a52b22528cf26668c8a1fbb02db4179469bb44`: exact integer arithmetic, direct ordered binary aggregate, session-independent framing and exclusive snapshot ownership address findings. CI [run 53172776516](https://github.com/snoe925/tollipon/actions/runs/53172776516) pending; wait before approval.
+
 **Review checkpoint (implementation):** `01728ed324d11e91f9436203d5fca96098760246`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
