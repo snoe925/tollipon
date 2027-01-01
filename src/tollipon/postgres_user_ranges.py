@@ -166,6 +166,16 @@ RANGE_PAYLOAD_SQL = (
 )
 
 
+def _summary_complete_sql() -> str:
+    """Wrap SUMMARY_SQL with a result-set envelope from the same scan."""
+    return (
+        "SELECT completed.range_id, completed.source_sha256, "
+        "completed.source_count, count(*) OVER () AS populated_range_count "
+        f"FROM ({SUMMARY_SQL}) AS completed "
+        "ORDER BY completed.range_id"
+    )
+
+
 class IdleSourceRequired(RuntimeError):
     """Raised when the range reader is given a non-idle source connection."""
 
@@ -272,12 +282,33 @@ class PostgresUserRangeReader:
 
         An empty source table yields an empty tuple. Query failure
         propagates; this method never substitutes an empty result.
+        Completeness is checked from the same statement's result-set
+        envelope, not from a second table scan.
         """
         self._require_open_snapshot()
         with self._source.cursor() as cur:
-            cur.execute(SUMMARY_SQL)
+            cur.execute(_summary_complete_sql())
             fetched = cur.fetchall()
-        return tuple(_as_range_summary(row) for row in fetched)
+            result_count = cur.rowcount
+        if type(result_count) is not int or result_count != len(fetched):
+            raise RuntimeError(
+                "summary enumeration is incomplete: "
+                f"cursor rowcount {result_count!r} != fetched {len(fetched)}"
+            )
+        if not fetched:
+            return ()
+        expected = fetched[0][3]
+        if type(expected) is not int or expected != len(fetched):
+            raise RuntimeError(
+                "summary enumeration is incomplete: "
+                f"expected {expected!r} populated ranges, got {len(fetched)}"
+            )
+        for row in fetched:
+            if len(row) != 4 or row[3] != expected:
+                raise RuntimeError(
+                    "summary enumeration envelope is inconsistent"
+                )
+        return tuple(_as_range_summary(row[:3]) for row in fetched)
 
     def fetch_range(self, range_id: int) -> tuple[UserRow, ...]:
         """Fetch typed payload rows for ``range_id`` from the open snapshot."""
