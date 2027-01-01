@@ -167,6 +167,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 
 - [PR #28](https://github.com/snoe925/tollipon/pull/28) head `3b46d38847bed1b8e837fbcab24067de467a3936`: **approved**. Actual in-transaction replacement digest/count and rollback, independent restart row oracle, lost ack at binding transition/apply/retirement with reopen and no stale reuse/extra retry writes. [CI 53183866945](https://github.com/snoe925/tollipon/actions/runs/53183866945) all five green; actual 3.13/3.14 logs each 136 passed, one intentional sentinel skip, 16 opt-in tests deselected; separate baseline passed. No independent local rerun or actual process-kill test. [Review](https://github.com/snoe925/tollipon/pull/28#pullrequestreview-6585447177) and exact-head merge permission sent. Owner pause after T013 and T004 remains binding; no new work.
 
+### 2027-01-01 — T004 initial review
+
+- [PR #29](https://github.com/snoe925/tollipon/pull/29) head `94eba8aad57530335db26a5a46aed46d8a4104ee`: **changes required**. Exact comparisons, independent UTF-16 bytes/length, five steps and 2022 opt-in tests promising. Require explicit owned source autocommit/committed-read mode, target transaction writer exclusion including creation, actual payload fetch failure after schema succeeds, malformed/unsupported Unicode fail-closed test and full expected rows after text mutations. [Review](https://github.com/snoe925/tollipon/pull/29#pullrequestreview-6585452975); Grok notified. Default CI queued at review, no merge authorized. Keep fixes narrow, owner-directed pause remains.
+
 **Review checkpoint (implementation):** `0592dbe464db5b7ba56d7071ddf79f373c6aa648`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
