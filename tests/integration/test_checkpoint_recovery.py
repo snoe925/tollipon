@@ -22,7 +22,12 @@ import tollipon.users as users_mod
 from tests.integration.user_cases import AFTER_CHANGE, SEED, mutate, seed
 from tollipon.checkpoints import RangeCheckpoint
 from tollipon.postgres_user_ranges import PostgresUserRangeReader
-from tollipon.users import IncompleteSummaryError, RangeSyncResult, sync_user_ranges
+from tollipon.users import (
+    IncompleteSummaryError,
+    RangeSyncResult,
+    derive_scope_version,
+    sync_user_ranges,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -30,11 +35,19 @@ UserRow = tuple[int, str, str | None, bool]
 
 _JOB = "users-replica"
 _SOURCE_ID = "fixture-postgres-users"
+_OTHER_SOURCE_ID = "other-logical-source"
 _SEED_BY_ID: tuple[UserRow, ...] = tuple(sorted(SEED, key=lambda row: row[0]))
 _AFTER_CHANGE_BY_ID: tuple[UserRow, ...] = AFTER_CHANGE
+_AFTER_RESTART_BY_ID: tuple[UserRow, ...] = (
+    (-7, "lin@example.test", "restart", False),
+    (0, "sam@example.test", "", True),
+    (9, "zoe@example.test", "Zoë", False),
+    (42, "ada@example.test", "Ada O'Neil", True),
+    (9007199254740993, "mei@example.test", "李梅", True),
+)
 _SEED_RANGE_IDS = (-1, 0, 900719925474)
+_REMAINING_AFTER_EMPTY_LIN = (0, 900719925474)
 _LIN_CHANGED: UserRow = (-7, "lin@example.test", "", True)
-_LIN_RESTART: UserRow = (-7, "lin@example.test", "restart", False)
 
 _SELECT_TARGET_SQL = (
     'SELECT id, email, display_name, active FROM "user" ORDER BY id'
@@ -114,11 +127,6 @@ def _checkpoint_state(
         for range_id, source_count, digest in range_rows
     )
     return binding, ranges
-
-
-def _range_ids(path: Path) -> tuple[int, ...]:
-    _binding, ranges = _checkpoint_state(path)
-    return tuple(range_id for range_id, _count, _digest in ranges)
 
 
 def _assert_idle(conn: psycopg.Connection) -> None:
@@ -304,8 +312,14 @@ def test_fail_after_checkpoint_replacement_restores_prior_rows_and_progress(
 ) -> None:
     target = tmp_path / "replica.duckdb"
     prior_state = _seeded_replica(pg_source, target)
+    prior_ranges = {
+        range_id: (source_count, digest)
+        for range_id, source_count, digest in prior_state[1]
+    }
     mutate(pg_source)
-    uncommitted: list[tuple[tuple[UserRow, ...], tuple[int, ...]]] = []
+    uncommitted: list[
+        tuple[tuple[UserRow, ...], int, int, bytes, int, bytes]
+    ] = []
     real_replace = users_mod.replace_checkpoint
 
     def replace_then_fail(
@@ -313,13 +327,23 @@ def test_fail_after_checkpoint_replacement_restores_prior_rows_and_progress(
     ) -> None:
         real_replace(conn, checkpoint)
         fetched_rows = conn.execute(_SELECT_TARGET_SQL).fetchall()
-        fetched_ranges = conn.execute(
-            "SELECT range_id FROM tollipon.source_ranges ORDER BY range_id"
-        ).fetchall()
+        replaced = conn.execute(
+            """
+            SELECT source_count, source_sha256
+            FROM tollipon.source_ranges
+            WHERE range_id = ?
+            """,
+            [checkpoint.range_id],
+        ).fetchone()
+        assert replaced is not None
         uncommitted.append(
             (
                 tuple(_as_user_row(tuple(row)) for row in fetched_rows),
-                tuple(int(row[0]) for row in fetched_ranges),
+                checkpoint.range_id,
+                int(replaced[0]),
+                _as_digest(replaced[1]),
+                checkpoint.source_count,
+                checkpoint.source_sha256,
             )
         )
         raise InducedApplyFailure(
@@ -333,9 +357,20 @@ def test_fail_after_checkpoint_replacement_restores_prior_rows_and_progress(
     _assert_idle(pg_source)
 
     assert uncommitted
-    written_rows, written_ranges = uncommitted[0]
+    (
+        written_rows,
+        replaced_range_id,
+        written_count,
+        written_digest,
+        input_count,
+        input_digest,
+    ) = uncommitted[0]
+    assert replaced_range_id == -1
     assert _LIN_CHANGED in written_rows
-    assert written_ranges == _SEED_RANGE_IDS
+    old_count, old_digest = prior_ranges[replaced_range_id]
+    assert (written_count, written_digest) != (old_count, old_digest)
+    assert written_count == input_count
+    assert written_digest == input_digest
     assert _checkpoint_state(target) == prior_state
     _assert_persisted(target, _SEED_BY_ID, _SEED_RANGE_IDS)
 
@@ -445,15 +480,14 @@ def test_interrupt_after_one_range_reapplies_when_source_changed(
     assert retry.ranges_emptied == 0
     assert payload_fetches == [-1, 0]
     recovered = _reopen_target_rows(target)
-    assert _LIN_RESTART in recovered
-    assert (9, "zoe@example.test", "Zoë", False) in recovered
+    assert recovered == _AFTER_RESTART_BY_ID
     recovered_state = _checkpoint_state(target)
     assert recovered_state[1][0] != after_crash[1][0]
     _assert_noop_replay(
         pg_source,
         target,
         payload_fetches,
-        recovered,
+        _AFTER_RESTART_BY_ID,
         _SEED_RANGE_IDS,
     )
 
@@ -535,14 +569,14 @@ def test_lost_commit_ack_reapplies_range_when_source_changed(
     assert retry.ranges_applied == 2
     assert payload_fetches == [-1, 0]
     recovered = _reopen_target_rows(target)
-    assert _LIN_RESTART in recovered
+    assert recovered == _AFTER_RESTART_BY_ID
     recovered_state = _checkpoint_state(target)
     assert recovered_state[1][0] != after_ack_loss[1][0]
     _assert_noop_replay(
         pg_source,
         target,
         payload_fetches,
-        recovered,
+        _AFTER_RESTART_BY_ID,
         _SEED_RANGE_IDS,
     )
 
@@ -651,4 +685,122 @@ def test_clean_retry_then_second_run_transfers_zero_payload_rows(
     _assert_persisted(target, _AFTER_CHANGE_BY_ID, _SEED_RANGE_IDS)
     _assert_noop_replay(
         pg_source, target, payload_fetches, _AFTER_CHANGE_BY_ID, _SEED_RANGE_IDS
+    )
+
+
+def test_lost_binding_commit_ack_cannot_reuse_old_checkpoints(
+    pg_source: psycopg.Connection,
+    tmp_path: Path,
+    payload_fetches: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "replica.duckdb"
+    prior_binding, _prior_ranges = _seeded_replica(pg_source, target)
+    assert prior_binding is not None
+    payload_fetches.clear()
+    injector = _CommitFaultInjector()
+    injector.lose_ack_on_commit = 1
+    monkeypatch.setattr(
+        users_mod.duckdb, "connect", injector.wrap_connect(_REAL_DUCKDB_CONNECT)
+    )
+    with pytest.raises(LostCommitAcknowledgement, match="acknowledgement was lost"):
+        _sync(pg_source, target, source_id=_OTHER_SOURCE_ID)
+    monkeypatch.setattr(users_mod.duckdb, "connect", _REAL_DUCKDB_CONNECT)
+    _assert_idle(pg_source)
+    assert payload_fetches == []
+
+    switched_binding, switched_ranges = _checkpoint_state(target)
+    assert switched_binding is not None
+    assert switched_binding[2] == derive_scope_version(
+        source_id=_OTHER_SOURCE_ID, database="postgres"
+    )
+    assert switched_binding[2] != prior_binding[2]
+    assert switched_ranges == ()
+    assert _reopen_target_rows(target) == _SEED_BY_ID
+
+    payload_fetches.clear()
+    bootstrap_b = _sync(pg_source, target, source_id=_OTHER_SOURCE_ID)
+    assert bootstrap_b == RangeSyncResult(0, 3, 0, 4)
+    assert payload_fetches == [-1, 0, 900719925474]
+    binding_b, ranges_b = _checkpoint_state(target)
+    assert binding_b is not None
+    assert binding_b[2] == switched_binding[2]
+    assert tuple(item[0] for item in ranges_b) == _SEED_RANGE_IDS
+    _assert_persisted(target, _SEED_BY_ID, _SEED_RANGE_IDS)
+
+    payload_fetches.clear()
+    bootstrap_a = _sync(pg_source, target, source_id=_SOURCE_ID)
+    assert bootstrap_a == RangeSyncResult(0, 3, 0, 4)
+    assert payload_fetches == [-1, 0, 900719925474]
+    restored_binding, restored_ranges = _checkpoint_state(target)
+    assert restored_binding is not None
+    assert restored_binding[2] == prior_binding[2]
+    assert tuple(item[0] for item in restored_ranges) == _SEED_RANGE_IDS
+    _assert_noop_replay(
+        pg_source, target, payload_fetches, _SEED_BY_ID, _SEED_RANGE_IDS
+    )
+
+
+def test_lost_retire_commit_ack_keeps_rows_and_retries_without_writes(
+    pg_source: psycopg.Connection,
+    tmp_path: Path,
+    payload_fetches: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "replica.duckdb"
+    _seeded_replica(pg_source, target)
+    with pg_source.cursor() as cur:
+        cur.execute('DELETE FROM public."user" WHERE id = %s', (-7,))
+    pg_source.commit()
+    payload_fetches.clear()
+    injector = _CommitFaultInjector()
+    # First commit is destination prepare; the next is emptied-range retirement.
+    injector.lose_ack_on_commit = 2
+    monkeypatch.setattr(
+        users_mod.duckdb, "connect", injector.wrap_connect(_REAL_DUCKDB_CONNECT)
+    )
+    with pytest.raises(LostCommitAcknowledgement, match="acknowledgement was lost"):
+        _sync(pg_source, target)
+    monkeypatch.setattr(users_mod.duckdb, "connect", _REAL_DUCKDB_CONNECT)
+    _assert_idle(pg_source)
+    assert payload_fetches == []
+
+    binding, ranges = _checkpoint_state(target)
+    assert binding is not None
+    assert tuple(item[0] for item in ranges) == _REMAINING_AFTER_EMPTY_LIN
+    assert _reopen_target_rows(target) == _SEED_BY_ID
+
+    writes: list[str] = []
+    real_replace = users_mod.replace_checkpoint
+    real_retire = users_mod.retire_range
+
+    def tracking_replace(
+        conn: duckdb.DuckDBPyConnection, checkpoint: RangeCheckpoint
+    ) -> None:
+        writes.append("replace")
+        real_replace(conn, checkpoint)
+
+    def tracking_retire(
+        conn: duckdb.DuckDBPyConnection, *, target_table: str, range_id: int
+    ) -> None:
+        writes.append("retire")
+        real_retire(conn, target_table=target_table, range_id=range_id)
+
+    monkeypatch.setattr(users_mod, "replace_checkpoint", tracking_replace)
+    monkeypatch.setattr(users_mod, "retire_range", tracking_retire)
+    payload_fetches.clear()
+    retry = _sync(pg_source, target)
+    assert retry == RangeSyncResult(2, 0, 0, 0)
+    assert payload_fetches == []
+    assert writes == []
+    binding_after, ranges_after = _checkpoint_state(target)
+    assert binding_after == binding
+    assert ranges_after == ranges
+    assert _reopen_target_rows(target) == _SEED_BY_ID
+    _assert_noop_replay(
+        pg_source,
+        target,
+        payload_fetches,
+        _SEED_BY_ID,
+        _REMAINING_AFTER_EMPTY_LIN,
     )
