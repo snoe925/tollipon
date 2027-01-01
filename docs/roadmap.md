@@ -1,5 +1,7 @@
 # One-way replication roadmap
 
+**Owner-directed pause (2027-01-01):** finish T013 and T004, verify approved merges and combined main CI, then stop implementation. T014, T015, T016 and any other new work remain on hold until the owner explicitly resumes, even when dependency-ready.
+
 ## 1. Full-scan reference
 
 **Accepted 2027-01-01:** [T009 PR #17](https://github.com/snoe925/tollipon/pull/17) merged and [main CI](https://github.com/snoe925/tollipon/actions/runs/53169738921) passed all five jobs on the first reproducible real-database milestone.
