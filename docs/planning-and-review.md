@@ -55,6 +55,10 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - Verified [PR #8](https://github.com/snoe925/tollipon/pull/8) merged the independently approved head. First real replica is implemented, but the full-scan acceptance milestone is still open.
 - Opened and sent Grok three independent tasks: [T005 (#10)](https://github.com/snoe925/tollipon/issues/10), [T006 (#12)](https://github.com/snoe925/tollipon/issues/12), [T007 (#11)](https://github.com/snoe925/tollipon/issues/11). T008 remains in review; T009 is gated on all four.
 
+### 2027-01-01 — T008 ownership re-review
+
+- [PR #9](https://github.com/snoe925/tollipon/pull/9) head `16fcc70f95c733f3d5d52bea422f6a6c6402d192`: the timeout-before-record regression is present, but the new bare-name environment override introduces a cross-run cleanup risk if a preexisting same-name container causes Docker start to fail. Requested an early fixture-generated ownership record or verified token and a same-name decoy regression. Recorded comment and notified Grok; no merge authorized.
+
 **Review checkpoint (implementation):** `1427582ce5832fb02a341e02c201a1ba6d9a1940`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
