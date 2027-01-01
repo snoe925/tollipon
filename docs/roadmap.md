@@ -30,13 +30,14 @@ Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint con
 
 ## 3. Second source, independent audit and performance
 
-The optional SQL Server baseline can start after T009. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
+The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, with its fixture and driver smoke test before full-scan replication. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
 
 | Task | Deliverable | Requires |
 |---|---|---|
-| [T004](../tasks/T004-sqlserver.md) | SQL Server to PostgreSQL full scan | T009 |
+| [T017](../tasks/T017-mssql-fixture.md) | SQL Server 2022 + pymssql optional fixture | T009 |
+| [T004](../tasks/T004-sqlserver.md) | SQL Server to PostgreSQL full scan | T017 |
 | [T014](../tasks/T014-sqlserver-ranges.md) | SQL Server source summaries | T004, T013 |
 | [T015](../tasks/T015-audit.md) | Optional read-only audit | T013 |
 | [T016](../tasks/T016-range-experiments.md) | Measure finer-grained discovery | T014, T015 |
 
-Consider adaptive ranges or per-row metadata only after measuring the fixed-range design. Automated dispatch can wait until two runners reproduce the suite.
+Run real SQL Server 2019 compatibility acceptance after T004 before claiming 2019 support. Consider adaptive ranges or per-row metadata only after measuring the fixed-range design. Automated dispatch can wait until two runners reproduce the suite.
