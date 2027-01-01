@@ -7,6 +7,7 @@ The connection fixture yields a fresh psycopg connection and does not create
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import subprocess
@@ -16,6 +17,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -31,9 +33,10 @@ PG_CONTAINER_PORT = "5432"
 # Test-only override so isolation probes can use a known sentinel without
 # persisting the random fixture password. Unset in normal runs.
 TEST_PASSWORD_ENV = "TOLLIPON_PG_TEST_PASSWORD"
-# Test-only reserved name so isolation parents can clean up before a child
-# writes its ready/record file. Unset in normal runs.
-TEST_CONTAINER_NAME_ENV = "TOLLIPON_PG_CONTAINER_NAME"
+# Parent-private path. The fixture publishes its generated name here before
+# Docker run so a parent can clean up after a pre-ready timeout.
+OWNERSHIP_RECORD_ENV = "TOLLIPON_PG_OWNERSHIP_RECORD"
+OWNER_LABEL = "tollipon.fixture-owner"
 
 
 class PostgresFixtureError(RuntimeError):
@@ -99,8 +102,43 @@ def _missing_container(detail: str) -> bool:
     return "no such container" in lowered or "no such object" in lowered
 
 
-def _remove_container(name: str, password: str = "") -> None:
-    """Remove only this named container and the anonymous volumes it owns."""
+def _inspect_owner_token(name: str, password: str) -> str | None:
+    """Return this container's owner token, or None if the container is absent."""
+    try:
+        result = _docker(["inspect", name], check=False, timeout=15)
+    except FileNotFoundError as exc:
+        raise PostgresFixtureError(
+            f"Docker is required to inspect PostgreSQL container {name}."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PostgresFixtureError(
+            f"Timed out inspecting PostgreSQL container {name}."
+        ) from exc
+    if result.returncode == 0:
+        try:
+            payload = json.loads(result.stdout)
+            labels = payload[0].get("Config", {}).get("Labels") or {}
+        except (json.JSONDecodeError, IndexError, AttributeError, TypeError) as exc:
+            raise PostgresFixtureError(
+                f"Failed to read ownership label for PostgreSQL container {name}."
+            ) from exc
+        token = labels.get(OWNER_LABEL)
+        return token if isinstance(token, str) else ""
+    detail = _sanitize(_combined_output(result), password)
+    if _missing_container(detail):
+        return None
+    raise PostgresFixtureError(
+        f"Failed to inspect PostgreSQL container {name}: {detail}".rstrip()
+    )
+
+
+def _remove_container(name: str, password: str = "", owner_token: str = "") -> None:
+    """Remove this container only when its ownership label matches this run."""
+    current = _inspect_owner_token(name, password)
+    if current is None:
+        return
+    if not owner_token or current != owner_token:
+        return
     try:
         result = _docker(["rm", "-f", "-v", name], check=False, timeout=30)
     except FileNotFoundError as exc:
@@ -229,7 +267,9 @@ def _wait_until_ready(
     )
 
 
-def _start_container(name: str, password: str, deadline: float) -> None:
+def _start_container(
+    name: str, password: str, owner_token: str, deadline: float
+) -> None:
     run_env = os.environ.copy()
     run_env["POSTGRES_PASSWORD"] = password
     try:
@@ -239,6 +279,8 @@ def _start_container(name: str, password: str, deadline: float) -> None:
                 "--detach",
                 "--name",
                 name,
+                "--label",
+                f"{OWNER_LABEL}={owner_token}",
                 "--env",
                 "POSTGRES_PASSWORD",
                 "--publish",
@@ -259,6 +301,19 @@ def _start_container(name: str, password: str, deadline: float) -> None:
         raise PostgresFixtureError(
             f"Failed to start PostgreSQL container {name}: {detail}\nLogs:\n{logs}"
         ) from exc
+
+
+def _publish_ownership_record(name: str, owner_token: str) -> None:
+    record_path = os.environ.get(OWNERSHIP_RECORD_ENV)
+    if not record_path:
+        return
+    target = Path(record_path)
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(
+        json.dumps({"name": name, "token": owner_token}),
+        encoding="utf-8",
+    )
+    temporary.replace(target)
 
 
 def _raise_with_cleanup(
@@ -282,22 +337,16 @@ def _raise_with_cleanup(
 @contextmanager
 def postgres_container() -> Iterator[PostgresHandle]:
     """Start one uniquely named container and always attempt owned cleanup."""
-    reserved_name = os.environ.get(TEST_CONTAINER_NAME_ENV)
-    if reserved_name:
-        if not reserved_name.startswith(CONTAINER_PREFIX):
-            raise PostgresFixtureError(
-                "Reserved PostgreSQL container name must use the fixture prefix."
-            )
-        name = reserved_name
-    else:
-        name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+    name = f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+    owner_token = uuid.uuid4().hex
     password = os.environ.get(TEST_PASSWORD_ENV) or secrets.token_urlsafe(24)
     conn: psycopg.Connection | None = None
+    _publish_ownership_record(name, owner_token)
     try:
         startup_deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
         _require_docker(password, startup_deadline)
         _ensure_image(password, startup_deadline)
-        _start_container(name, password, startup_deadline)
+        _start_container(name, password, owner_token, startup_deadline)
         port = _published_port(name, password, startup_deadline)
         conn = _wait_until_ready(name, port, password)
         yield PostgresHandle(name=name, port=port, connection=conn)
@@ -315,7 +364,7 @@ def postgres_container() -> Iterator[PostgresHandle]:
                     )
                 )
         try:
-            _remove_container(name, password)
+            _remove_container(name, password, owner_token)
         except PostgresFixtureError as exc:
             cleanup_errors.append(exc)
         # Drop the secret before leaving this frame so a later traceback

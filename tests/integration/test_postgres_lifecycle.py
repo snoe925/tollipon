@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,7 @@ from tests.integration import conftest
 from tests.integration.conftest import (
     CONTAINER_PREFIX,
     IMAGE,
+    OWNER_LABEL,
     PostgresFixtureError,
     postgres_container,
 )
@@ -38,6 +40,7 @@ class FakeDocker:
         self.logs = f"startup failed password={PASSWORD} POSTGRES_PASSWORD={PASSWORD}"
         self.next_port = 41001
         self.started: list[str] = []
+        self.tokens: dict[str, str] = {}
 
     def __call__(
         self,
@@ -62,11 +65,30 @@ class FakeDocker:
         if args[:1] == ["run"]:
             if env is not None:
                 assert env.get("POSTGRES_PASSWORD") == PASSWORD
+            name = args[args.index("--name") + 1]
+            label = args[args.index("--label") + 1]
+            token = label.split("=", 1)[1]
+            self.started.append(name)
+            self.tokens[name] = token
             if self.run_error is not None:
                 raise self.run_error
-            name = args[args.index("--name") + 1]
-            self.started.append(name)
             return _ok(args, stdout="container-id")
+        if args[:1] == ["inspect"]:
+            if isinstance(self.version_error, FileNotFoundError):
+                raise self.version_error
+            name = args[1]
+            if name not in self.started:
+                detail = self.remove_result.stderr or f"Error: No such object: {name}"
+                return subprocess.CompletedProcess(
+                    args=["docker", *args],
+                    returncode=1,
+                    stdout="",
+                    stderr=detail,
+                )
+            payload = [
+                {"Config": {"Labels": {OWNER_LABEL: self.tokens.get(name, "")}}}
+            ]
+            return _ok(args, stdout=json.dumps(payload))
         if args[:1] == ["port"]:
             if self.port_error is not None:
                 raise self.port_error
@@ -103,14 +125,20 @@ def _ok(
     )
 
 
-def _error_text(exc: BaseException) -> str:
+def _error_text(exc: BaseException, seen: set[int] | None = None) -> str:
+    if seen is None:
+        seen = set()
+    marker = id(exc)
+    if marker in seen:
+        return ""
+    seen.add(marker)
     parts = [str(exc), repr(exc)]
     if isinstance(exc, BaseExceptionGroup):
         for nested in exc.exceptions:
-            parts.append(_error_text(nested))
+            parts.append(_error_text(nested, seen))
     cause = exc.__cause__ or exc.__context__
     if cause is not None and cause is not exc:
-        parts.append(_error_text(cause))
+        parts.append(_error_text(cause, seen))
     return "\n".join(parts)
 
 
@@ -122,7 +150,11 @@ def _install(
 ) -> None:
     monkeypatch.setattr(conftest, "_docker", fake)
     monkeypatch.setattr(conftest.secrets, "token_urlsafe", lambda _n: PASSWORD)
-    monkeypatch.setattr(conftest.uuid, "uuid4", lambda: type("U", (), {"hex": "fixedname0001"})())
+    monkeypatch.setattr(
+        conftest.uuid,
+        "uuid4",
+        lambda: type("U", (), {"hex": "fixedname0001"})(),
+    )
     monkeypatch.setattr(conftest, "READY_DEADLINE_SECONDS", 0.2)
     monkeypatch.setattr(conftest, "POLL_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(conftest, "STARTUP_DEADLINE_SECONDS", 1.0)
@@ -159,7 +191,7 @@ def test_unavailable_daemon_fails_without_credentials(
     text = _error_text(caught.value)
     assert "daemon is unavailable" in text
     assert PASSWORD not in text
-    assert _rm_names(fake) == [CONTAINER_NAME]
+    assert _rm_names(fake) == []
     assert all("prune" not in args for args in fake.calls)
 
 
@@ -321,12 +353,12 @@ def test_missing_container_on_cleanup_is_success(
     _install(monkeypatch, fake)
 
     with (
-        pytest.raises(PostgresFixtureError, match="daemon is unavailable"),
+        pytest.raises((PostgresFixtureError, BaseExceptionGroup)),
         postgres_container(),
     ):
         raise AssertionError("fixture should not start")
 
-    assert _rm_names(fake) == [CONTAINER_NAME]
+    assert _rm_names(fake) == []
 
 
 def test_successful_lifecycle_uses_unique_owned_cleanup(

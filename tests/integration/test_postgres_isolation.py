@@ -12,11 +12,15 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration import conftest
 from tests.integration.conftest import (
     CONTAINER_PREFIX,
     IMAGE,
-    TEST_CONTAINER_NAME_ENV,
+    OWNER_LABEL,
+    OWNERSHIP_RECORD_ENV,
     TEST_PASSWORD_ENV,
+    PostgresFixtureError,
+    postgres_container,
 )
 
 pytestmark = pytest.mark.integration
@@ -73,7 +77,29 @@ def _container_state(name: str) -> str:
     )
 
 
-def _remove_owned_container(name: str) -> None:
+def _inspect_owner_token(name: str) -> str | None:
+    try:
+        result = _docker(["inspect", name], timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"timed out inspecting container {name}") from exc
+    if result.returncode == 0:
+        payload = json.loads(result.stdout)
+        labels = payload[0].get("Config", {}).get("Labels") or {}
+        token = labels.get(OWNER_LABEL)
+        return token if isinstance(token, str) else ""
+    detail = _combined_output(result)
+    if _is_not_found(detail):
+        return None
+    raise AssertionError(
+        f"docker inspect for {name} failed without proving absence: {detail}"
+    )
+
+
+def _remove_owned_container(name: str, token: str | None = None) -> None:
+    if token is not None:
+        current = _inspect_owner_token(name)
+        if current is None or current != token:
+            return
     try:
         result = _docker(["rm", "-f", "-v", name], timeout=30)
     except subprocess.TimeoutExpired as exc:
@@ -86,19 +112,40 @@ def _remove_owned_container(name: str) -> None:
     raise AssertionError(f"failed to remove owned container {name}: {detail}")
 
 
-def _cleanup_owned_containers(names: list[str]) -> None:
-    errors: list[str] = []
-    for name in names:
-        try:
-            _remove_owned_container(name)
-        except AssertionError as exc:
-            errors.append(str(exc))
-    if errors:
-        raise AssertionError("; ".join(errors))
+def _read_ownership(path: Path) -> tuple[str, str] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("name")
+    token = payload.get("token")
+    if (
+        isinstance(name, str)
+        and name.startswith(CONTAINER_PREFIX)
+        and isinstance(token, str)
+    ):
+        return name, token
+    return None
 
 
-def _reserve_container_name() -> str:
-    return f"{CONTAINER_PREFIX}{uuid.uuid4().hex}"
+def _read_ownership_name(path: Path) -> str | None:
+    owned = _read_ownership(path)
+    if owned is None:
+        return None
+    return owned[0]
+
+
+def _owned_records(paths: list[Path]) -> list[tuple[str, str]]:
+    records: list[tuple[str, str]] = []
+    for path in paths:
+        owned = _read_ownership(path)
+        if owned is not None:
+            records.append(owned)
+    return records
 
 
 def _read_record(path: Path) -> dict[str, object] | None:
@@ -127,6 +174,49 @@ def _reap_child(proc: subprocess.Popen[str] | None) -> None:
         proc.stdout.close()
     if proc.stderr is not None:
         proc.stderr.close()
+
+
+def _reap_and_cleanup(
+    procs: list[subprocess.Popen[str] | None],
+    ownership_paths: list[Path],
+    extra_names: list[str] | None = None,
+) -> None:
+    errors: list[str] = []
+    for proc in procs:
+        try:
+            _reap_child(proc)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"failed to reap child process: {exc}")
+    seen: set[str] = set()
+    for name, token in _owned_records(ownership_paths):
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            _remove_owned_container(name, token)
+        except AssertionError as exc:
+            errors.append(str(exc))
+    if extra_names:
+        for name in extra_names:
+            if name in seen:
+                continue
+            seen.add(name)
+            try:
+                _remove_owned_container(name)
+            except AssertionError as exc:
+                errors.append(str(exc))
+    if errors:
+        raise AssertionError("; ".join(errors))
+
+
+def _wait_for_ownership(path: Path, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        name = _read_ownership_name(path)
+        if name is not None:
+            return name
+        time.sleep(POLL_INTERVAL_SECONDS)
+    raise AssertionError(f"timed out waiting for ownership record {path}")
 
 
 def _wait_until_present(name: str, timeout: float) -> None:
@@ -174,9 +264,8 @@ def _run_pytest(
 
 
 def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
-    name_a = _reserve_container_name()
-    name_b = _reserve_container_name()
-    owned = [name_a, name_b]
+    ownership_a = tmp_path / "owner-a.txt"
+    ownership_b = tmp_path / "owner-b.txt"
     record_a = tmp_path / "smoke-a.json"
     record_b = tmp_path / "smoke-b.json"
     hold_a = tmp_path / "smoke-a.release"
@@ -187,8 +276,8 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
     env_b[SMOKE_RECORD_ENV] = str(record_b)
     env_a[SMOKE_HOLD_ENV] = str(hold_a)
     env_b[SMOKE_HOLD_ENV] = str(hold_b)
-    env_a[TEST_CONTAINER_NAME_ENV] = name_a
-    env_b[TEST_CONTAINER_NAME_ENV] = name_b
+    env_a[OWNERSHIP_RECORD_ENV] = str(ownership_a)
+    env_b[OWNERSHIP_RECORD_ENV] = str(ownership_b)
     command = [sys.executable, "-m", "pytest", SMOKE_NODE, "-q"]
     proc_a: subprocess.Popen[str] | None = None
     proc_b: subprocess.Popen[str] | None = None
@@ -211,6 +300,8 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
             text=True,
         )
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+        name_a: str | None = None
+        name_b: str | None = None
         payload_a: dict[str, object] | None = None
         payload_b: dict[str, object] | None = None
         while time.monotonic() < deadline:
@@ -221,10 +312,14 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
                     "a concurrent smoke process exited before both containers "
                     f"were live\n{stdout_a}{stderr_a}{stdout_b}{stderr_b}"
                 )
+            name_a = _read_ownership_name(ownership_a)
+            name_b = _read_ownership_name(ownership_b)
             payload_a = _read_record(record_a)
             payload_b = _read_record(record_b)
             if (
-                payload_a is not None
+                name_a is not None
+                and name_b is not None
+                and payload_a is not None
                 and payload_b is not None
                 and _container_state(name_a) == "present"
                 and _container_state(name_b) == "present"
@@ -236,6 +331,7 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
                 "timed out waiting for both concurrent smoke containers to be live"
             )
 
+        assert name_a is not None and name_b is not None
         assert payload_a is not None and payload_b is not None
         assert payload_a["name"] == name_a
         assert payload_b["name"] == name_b
@@ -260,19 +356,17 @@ def test_two_concurrent_smoke_processes(tmp_path: Path) -> None:
         if not released:
             hold_a.write_text("release", encoding="utf-8")
             hold_b.write_text("release", encoding="utf-8")
-        _reap_child(proc_a)
-        _reap_child(proc_b)
-        _cleanup_owned_containers(owned)
+        _reap_and_cleanup([proc_a, proc_b], [ownership_a, ownership_b])
 
 
 def test_timeout_after_docker_start_before_record_cleans_owned_container(
     tmp_path: Path,
 ) -> None:
-    owned = _reserve_container_name()
+    ownership = tmp_path / "owner-timeout.txt"
     record = tmp_path / "smoke-timeout.json"
     pause = tmp_path / "smoke-timeout.pause"
     env = os.environ.copy()
-    env[TEST_CONTAINER_NAME_ENV] = owned
+    env[OWNERSHIP_RECORD_ENV] = str(ownership)
     env[SMOKE_RECORD_ENV] = str(record)
     env[PAUSE_BEFORE_RECORD_ENV] = str(pause)
     proc: subprocess.Popen[str] | None = None
@@ -285,17 +379,66 @@ def test_timeout_after_docker_start_before_record_cleans_owned_container(
             stderr=subprocess.PIPE,
             text=True,
         )
+        owned = _wait_for_ownership(ownership, READY_TIMEOUT_SECONDS)
         _wait_until_present(owned, READY_TIMEOUT_SECONDS)
         assert not record.exists()
         _reap_child(proc)
         proc = None
         assert not record.exists()
-        _cleanup_owned_containers([owned])
+        _reap_and_cleanup([], [ownership])
         assert _container_state(owned) == "absent"
     finally:
         pause.write_text("release", encoding="utf-8")
-        _reap_child(proc)
-        _cleanup_owned_containers([owned])
+        _reap_and_cleanup([proc], [ownership])
+
+
+def test_same_name_decoy_survives_failed_launch_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixed = uuid.uuid4().hex
+    decoy = f"{CONTAINER_PREFIX}{fixed}"
+    ownership = tmp_path / "owner-decoy.json"
+    password = uuid.uuid4().hex
+    try:
+        started = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--detach",
+                "--name",
+                decoy,
+                "--env",
+                "POSTGRES_PASSWORD",
+                "--publish",
+                "127.0.0.1::5432",
+                IMAGE,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "POSTGRES_PASSWORD": password},
+            timeout=60,
+        )
+        assert started.returncode == 0, started.stderr
+        monkeypatch.setattr(
+            conftest.uuid,
+            "uuid4",
+            lambda: type("U", (), {"hex": fixed})(),
+        )
+        monkeypatch.setenv(OWNERSHIP_RECORD_ENV, str(ownership))
+        with (
+            pytest.raises(PostgresFixtureError, match="Failed to start"),
+            postgres_container(),
+        ):
+            raise AssertionError("fixture should not start over a decoy")
+        assert _container_state(decoy) == "present"
+        owned = _read_ownership(ownership)
+        assert owned is not None
+        assert owned[0] == decoy
+        _reap_and_cleanup([], [ownership])
+        assert _container_state(decoy) == "present"
+    finally:
+        _remove_owned_container(decoy)
 
 
 def _start_decoy(name: str) -> None:
@@ -329,7 +472,7 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
     tmp_path: Path,
 ) -> None:
     decoy = f"{CONTAINER_PREFIX}decoy-{uuid.uuid4().hex}"
-    owned = _reserve_container_name()
+    ownership = tmp_path / "owner-probe.txt"
     record = tmp_path / "probe.json"
     try:
         _start_decoy(decoy)
@@ -339,12 +482,14 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
                 PROBE_ENV: "fail",
                 PROBE_RECORD_ENV: str(record),
                 TEST_PASSWORD_ENV: PASSWORD_SENTINEL,
-                TEST_CONTAINER_NAME_ENV: owned,
+                OWNERSHIP_RECORD_ENV: str(ownership),
             },
         )
         output = result.stdout + result.stderr
         assert result.returncode != 0, output
+        owned = _read_ownership_name(ownership)
         payload = json.loads(record.read_text(encoding="utf-8"))
+        assert owned is not None
         assert payload["name"] == owned
         assert "password" not in payload
         assert owned != decoy
@@ -359,11 +504,11 @@ def test_failed_probe_cleans_owned_container_and_leaves_decoy(
         ]
         assert leftover_files == []
     finally:
-        _cleanup_owned_containers([decoy, owned])
+        _reap_and_cleanup([], [ownership], extra_names=[decoy])
 
 
 def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
-    owned = _reserve_container_name()
+    ownership = tmp_path / "owner-creds.txt"
     record = tmp_path / "probe-creds.json"
     try:
         result = _run_pytest(
@@ -372,12 +517,14 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
                 PROBE_ENV: "fail",
                 PROBE_RECORD_ENV: str(record),
                 TEST_PASSWORD_ENV: PASSWORD_SENTINEL,
-                TEST_CONTAINER_NAME_ENV: owned,
+                OWNERSHIP_RECORD_ENV: str(ownership),
             },
             extra_args=["-l"],
         )
         output = result.stdout + result.stderr
+        owned = _read_ownership_name(ownership)
         payload = json.loads(record.read_text(encoding="utf-8"))
+        assert owned is not None
         assert payload["name"] == owned
         assert "password" not in payload
         assert result.returncode != 0, output
@@ -390,7 +537,7 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
         ]
         assert leftover_files == []
     finally:
-        _cleanup_owned_containers([owned])
+        _reap_and_cleanup([], [ownership])
 
 
 @pytest.mark.skipif(
@@ -399,9 +546,6 @@ def test_failing_fixture_output_omits_credentials(tmp_path: Path) -> None:
 )
 def test_probe_pg_source_then_fail(pg_handle, pg_source) -> None:
     assert pg_source.info.password == os.environ[TEST_PASSWORD_ENV]
-    reserved = os.environ.get(TEST_CONTAINER_NAME_ENV)
-    if reserved:
-        assert pg_handle.name == reserved
     record_path = os.environ[PROBE_RECORD_ENV]
     Path(record_path).write_text(
         json.dumps({"name": pg_handle.name, "port": pg_handle.port}),
