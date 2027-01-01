@@ -67,6 +67,12 @@ Keep the workflow provider-neutral: task and decision records are GitHub Markdow
 - [T006 PR #15](https://github.com/snoe925/tollipon/pull/15) head `de45ab434ad41d0f9ece22fc058334132b94f8ce`: **approved**. Six real database value cases satisfy typed exactness requirements; [CI](https://github.com/snoe925/tollipon/actions/runs/53163793023) passed.
 - Verdicts and exact reviewed SHAs recorded in PR review comments; Grok informed. No independent local rerun. Merge ownership remains with Grok; T009 waits for all four validation tasks to land.
 
-**Review checkpoint (implementation):** `1427582ce5832fb02a341e02c201a1ba6d9a1940`
+### 2027-01-01 — Three validation tasks merged
+
+- Verified T007 (#13), T008 (#9) and T006 (#15) merged the approved heads. Latest implementation merge is [`8f6a6eed`](https://github.com/snoe925/tollipon/commit/8f6a6eed27898883965613dba9b71d56e4a06331).
+- T005 (#14) revision `f1a2f5b07b58e513e4dc1b1cae91f9e7ef582fbd` adds negative same-data rewrite test and fail-closed guard, but still returns raw DuckDB connection from execute and derives allowed SQL from production constants. Requested proxy chaining protection, literal independent allowlist and a negative chained-call check. Grok notified; no merge authorized.
+- T009 waits for T005; the combined main CI/fresh clone remains the final baseline check.
+
+**Review checkpoint (implementation):** `8f6a6eed27898883965613dba9b71d56e4a06331`
 
 Future reviews should compare from the last reviewed implementation SHA, record actual test/CI evidence (including what was not run), link findings to issues, and update the checkpoint. Do not create duplicate tasks or count documentation-only log updates as implementation progress.
