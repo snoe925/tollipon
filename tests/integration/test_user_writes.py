@@ -100,20 +100,29 @@ class UnexpectedDestinationMutation(AssertionError):
 class _RecordingConnection:
     """Fail closed on unexpected destination mutation APIs and SQL."""
 
-    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+    def __init__(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        *,
+        replay_guard: bool = False,
+    ) -> None:
         self._conn = conn
+        self.replay_guard = replay_guard
         self.row_writes: list[tuple[str, object]] = []
         self.unexpected_mutations: list[tuple[str, object]] = []
 
     def execute(self, query: str, parameters: object = None) -> object:
         normalized = _normalize_sql(query)
-        if normalized in _ALLOWED_ROW_WRITE_SQL:
-            self.row_writes.append((query, parameters))
-        elif normalized not in _ALLOWED_NON_MUTATING_SQL:
+        if normalized in _ALLOWED_NON_MUTATING_SQL:
+            if parameters is None:
+                return self._conn.execute(query)
+            return self._conn.execute(query, parameters)
+        if self.replay_guard or normalized not in _ALLOWED_ROW_WRITE_SQL:
             self.unexpected_mutations.append((query, parameters))
             raise UnexpectedDestinationMutation(
                 f"unexpected destination SQL during sync: {query!r}"
             )
+        self.row_writes.append((query, parameters))
         if parameters is None:
             return self._conn.execute(query)
         return self._conn.execute(query, parameters)
@@ -158,10 +167,18 @@ class WriterSpy:
     real_writer: object
     calls: list[_WriterCall] = field(default_factory=list)
     connections: list[_RecordingConnection] = field(default_factory=list)
+    replay_guard: bool = False
+
+    def arm_replay_guard(self) -> None:
+        """Reject every destination statement except the baseline read/DDL/txn set."""
+        self.replay_guard = True
 
     def wrap_connect(self, real_connect: object):
         def connect(*args: object, **kwargs: object) -> _RecordingConnection:
-            wrapped = _RecordingConnection(real_connect(*args, **kwargs))
+            wrapped = _RecordingConnection(
+                real_connect(*args, **kwargs),
+                replay_guard=self.replay_guard,
+            )
             self.connections.append(wrapped)
             return wrapped
 
@@ -281,6 +298,7 @@ def test_unchanged_replay_executes_zero_row_writes(
     snapshot = _reopen_target_rows(target)
     assert snapshot == _AFTER_CHANGE_BY_ID
 
+    writer_spy.arm_replay_guard()
     result = sync_users(pg_source, target)
     assert result == SyncResult(
         inserted=0, updated=0, unchanged=5, destination_only=0
@@ -311,6 +329,7 @@ def test_destination_only_key_remains_untouched(
 
     _delete_source_user(pg_source, 42)
     writes_before_drift = list(writer_spy.destination_writes())
+    writer_spy.arm_replay_guard()
     result = sync_users(pg_source, target)
     assert result == SyncResult(
         inserted=0, updated=0, unchanged=4, destination_only=1
@@ -354,6 +373,8 @@ def test_spy_rejects_same_data_table_rewrite_on_replay(
     sync_users(pg_source, target)
     snapshot = _reopen_target_rows(target)
     assert snapshot == _AFTER_CHANGE_BY_ID
+
+    writer_spy.arm_replay_guard()
 
     def rewriting_writer(
         conn: duckdb.DuckDBPyConnection,
