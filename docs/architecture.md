@@ -25,4 +25,4 @@ The incremental path may upsert every source row in a changed range. It does not
 
 ## Deployment
 
-Start with PostgreSQL to embedded DuckDB. Keep the checkpoint table in the same DuckDB file as the replica. Later use the same transaction boundary in PostgreSQL for a SQL Server source. Reserve Compose for the optional SQL Server developer environment.
+Start with PostgreSQL to embedded DuckDB. Keep the checkpoint table in the same DuckDB file as the replica. Later use the same transaction boundary in PostgreSQL for a SQL Server source. The optional [SQL Server source plan](sqlserver.md) selects SQL Server 2022 Developer and pymssql, with a dedicated read connection and PostgreSQL target. Keep the default PostgreSQL-to-DuckDB suite independent; optional Compose is for manual developer setup only.
