@@ -156,13 +156,13 @@ Report the frozen source time, last completed window, dates due, checked, deferr
 
 ## Other owner choices
 
-[Insert-only replication](insert-only.md) is available for the fixed LedgerEvent mapping. Modification time and combined discovery remain proposals.
+[Insert-only replication](insert-only.md) is available for the fixed LedgerEvent mapping. [Timestamp and combined upsert policies](change-discovery.md) support AccountChange.
 
 | Python choice | Action | Known omission |
 |---|---|---|
 | `InsertsOnly("EventId", overlap_ids=1000)` | Read above the saved insertion ID through a frozen upper bound, also rereading the last 1,000 ID values. Insert missing keys only. | Edits and late inserts below the overlap. ID 102 can become visible before 101. |
 | `ByModified("ModifiedAt", overlap=timedelta(minutes=30))` | Include inserts and edits in a half-open timestamp interval, starting before the last completed boundary. Page by unrounded time and full key. | Missing or backdated stamps and commits later than the overlap. |
-| Several signals | Union selected keys, deduplicate by full key and fetch the authoritative row once from the same view. | Changes outside every signal. Require explicit upsert behavior before combining rules. |
+| `Combined(..., on_conflict="upsert")` | Union selected keys, deduplicate by full key and fetch the authoritative row once from the same view. | Changes outside every signal. Require explicit upsert behavior before combining rules. |
 
 A new insertion ID can find a backdated insert. A reliable modification timestamp can find an old correction. A maximum account number cannot identify new dates for existing accounts. Never combine independent column maxima into a fictitious last row. Preserve destination-only rows for every strategy.
 
