@@ -12,7 +12,7 @@ import json
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +47,13 @@ from tollipon.postgres_user_ranges import (
 
 # (id, email, display_name, active)
 UserRow = tuple[int, str, str | None, bool]
+
+_MANAGED_SQL = """
+SELECT 1 FROM duckdb_tables()
+WHERE database_name = current_database() AND lower(schema_name) = 'tollipon'
+AND lower(table_name) IN ('target_bindings', 'source_ranges', 'history_binding', 'history_dates')
+LIMIT 1
+""".strip()
 
 _CREATE_TARGET_SQL = """
 CREATE TABLE IF NOT EXISTS "user" (
@@ -143,6 +150,10 @@ class UnsupportedSchemaError(RuntimeError):
     """Raised when the source or target schema is not the supported user table."""
 
 
+class ManagedDestinationError(RuntimeError):
+    """The baseline cannot overwrite a checkpoint-managed file."""
+
+
 class DestinationWriterBusy(RuntimeError):
     """Raised when another writer already owns the destination file."""
 
@@ -190,11 +201,13 @@ def sync_users(source: psycopg.Connection, target: Path) -> SyncResult:
     and propagate. The DuckDB connection is closed on every path.
     """
     _require_idle_source(source)
-    source_rows = _read_source_rows(source)
-    conn = duckdb.connect(str(target))
-    try:
+    path = _canonical_destination_path(target)
+    with _hold_destination_writer(path), closing(_open_destination(path)) as conn:
         conn.begin()
         try:
+            if conn.execute(_MANAGED_SQL).fetchall():
+                raise ManagedDestinationError("use a separate file for the full-scan baseline")
+            source_rows = _read_source_rows(source)
             conn.execute(_CREATE_TARGET_SQL)
             dest_rows = _read_target_rows(conn)
             inserts, updates, unchanged, destination_only = _diff(
@@ -205,8 +218,6 @@ def sync_users(source: psycopg.Connection, target: Path) -> SyncResult:
         except Exception:
             conn.rollback()
             raise
-    finally:
-        conn.close()
     return SyncResult(
         inserted=len(inserts),
         updated=len(updates),
