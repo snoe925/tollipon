@@ -15,7 +15,7 @@ from typing import Any
 import psycopg
 from psycopg.pq import TransactionStatus
 
-from tollipon.users import SyncResult, UserRow
+from tollipon.users import ManagedDestinationError, SyncResult, UserRow
 
 SourceFactory = Callable[[], Any]
 TargetFactory = Callable[[], psycopg.Connection]
@@ -174,6 +174,10 @@ def sync_sqlserver_users(
     try:
         _require_idle_target(target)
         _acquire_target_lock(target)
+        with target.cursor() as cur:
+            cur.execute("SELECT pg_catalog.to_regclass('tollipon.sqlserver_binding')")
+            if cur.fetchone()[0] is not None:
+                raise ManagedDestinationError("use a separate PostgreSQL database for the baseline")
         source_rows = _read_owned_source(source_factory)
         return _apply_target(target, source_rows)
     except Exception:

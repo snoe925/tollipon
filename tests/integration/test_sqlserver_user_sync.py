@@ -387,6 +387,7 @@ _ALLOWED_REPLAY_SQL = frozenset(
     {
         _normalize_sql("SELECT pg_try_advisory_xact_lock(%s, %s)"),
         _normalize_sql('LOCK TABLE public."user" IN SHARE ROW EXCLUSIVE MODE'),
+        _normalize_sql("SELECT pg_catalog.to_regclass('tollipon.sqlserver_binding')"),
         _normalize_sql(_TARGET_EXISTS_SQL),
         _normalize_sql(
             """

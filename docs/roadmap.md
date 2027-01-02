@@ -1,6 +1,6 @@
 # One-way replication roadmap
 
-**Policy work resumed (2027-01-01).** The owner authorized a combined implementation step for the [table policy plan](#4-table-refresh-policies). [Issue #34](https://github.com/snoe925/tollipon/issues/34) covers T018 and T019 together. T014–T016 and external agent dispatch remain on hold. A task file or merged dependency alone never authorizes dispatch.
+**Policy work resumed (2027-01-01).** The owner authorized a combined implementation step for the [table policy plan](#4-table-refresh-policies). [Issue #34](https://github.com/snoe925/tollipon/issues/34) covers T018 and T019 together. The owner subsequently authorized T014–T016 in [issue #46](https://github.com/snoe925/tollipon/issues/46). External agent dispatch remains on hold. A task file or merged dependency alone never authorizes dispatch.
 
 ## 1. Full-scan reference
 
@@ -36,7 +36,7 @@ Follow the [decision](decisions/0001-one-way-replication.md) and [checkpoint con
 
 ## 3. Second source, independent audit and performance
 
-**Accepted 2027-01-01:** [T017](https://github.com/snoe925/tollipon/pull/23) and [T004](https://github.com/snoe925/tollipon/pull/29) merged and verified on main. SQL Server 2022 Developer/pymssql native x86-64 full-scan reference passes actual opt-in acceptance (PR-reported tests). 2019 compatibility remains unverified on an actual 2019 server; SQL Server hash work is paused.
+**Accepted 2027-01-01:** [T017](https://github.com/snoe925/tollipon/pull/23) and [T004](https://github.com/snoe925/tollipon/pull/29) merged and verified on main. SQL Server 2022 Developer/pymssql native x86-64 full-scan reference passes actual opt-in acceptance (PR-reported tests). 2019 compatibility remains unverified on an actual 2019 server.
 
 The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, with its fixture and driver smoke test before full-scan replication. It does not block the PostgreSQL to DuckDB path. Add SQL Server summaries only after the first incremental path is safe to retry. Keep independent verification available on demand.
 
@@ -47,6 +47,8 @@ The optional [SQL Server 2022 / pymssql path](sqlserver.md) starts after T009, w
 | [T014](../tasks/T014-sqlserver-ranges.md) | SQL Server source summaries | T004, T013 |
 | [T015](../tasks/T015-audit.md) | Optional read-only audit | T013 |
 | [T016](../tasks/T016-range-experiments.md) | Measure finer-grained discovery | T014, T015 |
+
+[Issue #46](https://github.com/snoe925/tollipon/issues/46) groups the remaining three tasks in one review. Check [SQL Server snapshot acceptance](sqlserver.md#incremental-path), [audit and repair](source-checkpoints.md#audit-and-repair-in-python) and [the range comparison](range-experiments.md). Distinguish live SQL Server evidence from the default PostgreSQL transaction test.
 
 Run real SQL Server 2019 compatibility acceptance after T004 before claiming 2019 support. Consider adaptive ranges or per-row metadata only after measuring the fixed-range design. Automated dispatch can wait until two runners reproduce the suite.
 

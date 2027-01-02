@@ -158,12 +158,13 @@ jobs:
         run: uv run python -m pytest -m "not integration"
 
   crossover:
-    name: Account history benchmarks
+    name: Replication benchmarks
     if: >-
       github.event_name == 'pull_request' &&
       (contains(github.event.pull_request.title, '[benchmark]') ||
        contains(github.event.pull_request.title, '[updates]') ||
-       contains(github.event.pull_request.title, '[signals]'))
+       contains(github.event.pull_request.title, '[signals]') ||
+       contains(github.event.pull_request.title, '[ranges]'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -181,3 +182,31 @@ jobs:
         run: uv run --locked python -m tests.integration.update_load
       - if: contains(github.event.pull_request.title, '[signals]')
         run: uv run --locked python -m tests.integration.signals
+      - if: contains(github.event.pull_request.title, '[ranges]')
+        run: uv run --locked python -m tests.integration.range_experiments
+
+  sqlserver-ranges:
+    name: SQL Server 2022 ranges
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.title, '[mssql]') &&
+      vars.ACCEPT_EULA == 'Y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Test both SQL Server paths
+        env:
+          ACCEPT_EULA: ${{ vars.ACCEPT_EULA }}
+        run: |
+          uname -m
+          uv run --locked --extra mssql python -m pytest --run-mssql -q -x \
+            tests/integration/test_sqlserver_ranges.py tests/integration/test_sqlserver_user_sync.py
