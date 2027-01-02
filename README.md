@@ -31,6 +31,10 @@ The [policy and planner](docs/table-policies.md) take immutable Python values an
 
 For larger initial copies, [group up to 32 dates per commit](docs/table-policies.md#group-commits-during-the-initial-copy) with `seed_batch_days=32`. Run the [optional benchmark](docs/freshness.md#measure-when-a-selective-refresh-becomes-faster) to compare full copies and selective refreshes at several table sizes.
 
+## Copy append-only events
+
+Use [InsertsOnly](docs/insert-only.md) for PostgreSQL LedgerEvent rows keyed by an increasing BIGINT. Each DuckDB replica saves its source maximum. A configurable overlap can catch late commits close to that maximum. Existing rows keep their values. For mutable tables, see the [update benchmark](docs/freshness.md#measure-edits-across-dates).
+
 ## Development
 
 ### Prerequisites

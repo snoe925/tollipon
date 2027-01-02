@@ -92,7 +92,9 @@ def _control(pg, sql, path):
     }
 
 
-def _measure(pg, path, cutoff, at, data, replay=None, *, seed_batch_days=1):
+def _measure(
+    pg, path, cutoff, at, data, replay=None, *, seed_batch_days=1, policy=None
+):
     queries = []
     read = refresh._read
 
@@ -100,7 +102,8 @@ def _measure(pg, path, cutoff, at, data, replay=None, *, seed_batch_days=1):
         queries.append((sql, params))
         return read(cur, sql, params)
 
-    policy = account_policy("AccountHistory", history_start=cutoff)
+    if policy is None:
+        policy = account_policy("AccountHistory", history_start=cutoff)
     with patch.object(refresh, "_read", record):
         start = perf_counter()
         result = sync_table(
