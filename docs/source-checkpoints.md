@@ -64,3 +64,29 @@ Then remove -7 at the source. Expect two skips, one emptied range, zero payload 
 An optional read-only audit compares ordered typed rows by key. Report source-only, mismatched and destination-only keys. Never silently repair, update progress or propagate changes upstream. In tests, damage a destination value after a successful run. Normal replication skips the matching source range. Audit must find the mismatch. Explicitly invalidate that range and rerun to restore the source value. Extra rows remain until a separate operator decision.
 
 Run the baseline and incremental paths on separate test files. If any other writer changes a managed table, including a baseline replay, treat the affected checkpoints as invalid before relying on them again.
+
+## Audit and repair in Python
+
+Use an idle psycopg connection and the existing DuckDB file. Pause competing writes if you want a stable comparison. The two engines have separate snapshots. A source change since the last sync can appear as a discrepancy.
+
+```python
+from tollipon.audit import audit_users, invalidate_user_keys
+from tollipon.users import sync_user_ranges
+
+report = audit_users(pg, path)
+print(report.missing, report.mismatched, report.extra)
+```
+
+The audit uses a read-only PostgreSQL transaction and a read-only DuckDB connection. It merges ordered rows in pages and retains the discrepant keys. It ignores saved hashes. Text compares exactly, including trailing spaces, distinct Unicode sequences, empty values and NULL. The audit reads both tables in full and never runs during normal replication.
+
+After reviewing the keys, use the active job and the same source identity as the original sync. This explicit step invalidates whole buckets in one transaction. It leaves the data in place until replay succeeds.
+
+```python
+affected = report.missing + report.mismatched
+if affected:
+    invalidate_user_keys(path, job_id="edge", keys=affected)
+    sync_user_ranges(pg, path, job_id="edge", source_id="accounts-east")
+    print(audit_users(pg, path))
+```
+
+If interrupted, repeat the sync. Extra rows remain for a separate operator decision. Use a fresh replica when you need to remove all old destination-only data.

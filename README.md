@@ -2,7 +2,7 @@
 
 Tollipon is a project for one-way database migration and replication. The source owns the data. Each downstream replica keeps its own progress.
 
-**Status** — The fixed [user example](docs/user-sync.md) supports a full scan and incremental copying with saved PostgreSQL source hashes into DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL and checks replication, recovery, isolation and value boundaries. An optional SQL Server 2022 Developer to PostgreSQL full scan uses pymssql behind `--run-mssql`.
+**Status** — The fixed [user example](docs/user-sync.md) supports a full scan and incremental copying with saved PostgreSQL source hashes into DuckDB. From a fresh clone, `uv run python -m pytest` starts disposable Docker PostgreSQL and checks replication, recovery, isolation and value boundaries. The optional [SQL Server 2022 to PostgreSQL path](docs/sqlserver.md#incremental-path) uses pymssql for full copies and snapshot-based ranges. Its live tests require explicit opt-in.
 
 ## How incremental replication works
 
@@ -15,7 +15,7 @@ Use separate DuckDB files for the full-scan and incremental examples. `sync_user
 
 An unchanged run can still scan the source. It transfers summaries without transferring user rows or hashing the destination. A changed range can send some unchanged rows.
 
-Tollipon leaves destination-only rows in place. Direct edits to a replica can escape source-only checks. An [independent audit](tasks/T015-audit.md) is planned. Changes never flow back to the source.
+Tollipon leaves destination-only rows in place. Direct edits to a replica can escape source-only checks. Run an [independent audit](docs/source-checkpoints.md#audit-and-repair-in-python) to check actual rows. See the [range experiment](docs/range-experiments.md) for the cost of scattered updates. Changes never flow back to the source.
 
 See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoint contract](docs/source-checkpoints.md) and [agent roadmap](docs/roadmap.md).
 
@@ -105,13 +105,9 @@ On native Linux x86-64 with Docker, after accepting the SQL Server Developer EUL
 ACCEPT_EULA=Y uv run --extra mssql python -m pytest --run-mssql
 ```
 
-That command starts a disposable SQL Server 2022 container with a pinned image digest, waits with pymssql `SELECT 1`, and checks Unicode `NVARCHAR`, `BIT`/`BIGINT` driver values, and a SELECT-only replication login. The same opt-in command also runs the SQL Server to PostgreSQL full-scan baseline. See [T017](tasks/T017-mssql-fixture.md), [T004](tasks/T004-sqlserver.md) and the [SQL Server plan](docs/sqlserver.md).
+That command starts a disposable SQL Server 2022 container with a pinned image digest, waits with pymssql `SELECT 1`, and checks Unicode `NVARCHAR`, `BIT`/`BIGINT` driver values, and a SELECT-only replication login. It also exercises both the full scan and the [incremental snapshot path](docs/sqlserver.md#incremental-path) against PostgreSQL.
 
-### Planned work
-
-- [Account history](docs/roadmap.md#4-table-refresh-policies) owner review of selective reads and delayed corrections
-- [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
-- Later audit and range experiments
+See [the roadmap](docs/roadmap.md) for task dependencies and evidence.
 
 ## The name
 
