@@ -1,14 +1,14 @@
 """Destination half of one AccountHistory run. The reader owns the source snapshot."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
 
 from .checkpoints import _local_catalog, _qualify
-from .planner import Checked, Coverage, DatePlan, plan_dates
+from .planner import Checked, Coverage, DateCheck, DatePlan, plan_dates
 from .policies import TablePolicy
 from .users import (
     _canonical_destination_path,
@@ -61,6 +61,66 @@ def _transaction(db):
         raise
 
 
+def _scope(policy, job_id, source_id, database, rebootstrap):
+    if (
+        policy.table != "AccountHistory"
+        or policy.key != _KEY
+        or policy.refresh.column != _KEY[0]
+    ):
+        raise ValueError("unsupported account history mapping")
+    if type(rebootstrap) is not bool:
+        raise ValueError("rebootstrap must be a boolean")
+    identity = tuple(
+        _require_run_identity(value, name)
+        for name, value in (
+            ("job_id", job_id),
+            ("source_id", source_id),
+            ("database", database),
+        )
+    )
+    if identity != (job_id, source_id, database):
+        raise ValueError("ambiguous identity with surrounding whitespace")
+    return (*identity, _MAPPING, policy.to_json())
+
+
+def preview_history(
+    path,
+    policy,
+    *,
+    job_id,
+    source_id,
+    database,
+    as_of,
+    source_min,
+    source_max,
+    rebootstrap=False,
+    replay=None,
+):
+    """Never create an absent file or migrate metadata during preview."""
+    path = _canonical_destination_path(path)
+    if not path.exists():
+        _scope(policy, job_id, source_id, database, rebootstrap)
+        if replay is not None:
+            raise ValueError("replay requires a completed seed")
+        return plan_dates(
+            policy, as_of=as_of, source_min=source_min, source_max=source_max
+        )
+    with duckdb.connect(str(path), read_only=True) as db:
+        db.execute("SET TimeZone='UTC'")
+        return HistoryWriter(db).start(
+            policy,
+            job_id=job_id,
+            source_id=source_id,
+            database=database,
+            as_of=as_of,
+            source_min=source_min,
+            source_max=source_max,
+            rebootstrap=rebootstrap,
+            replay=replay,
+            preview=True,
+        )
+
+
 class HistoryWriter:
     """One plan per owner. Reopen after an error or uncertain commit."""
 
@@ -86,32 +146,16 @@ class HistoryWriter:
         source_min: date | None,
         source_max: date | None,
         rebootstrap: bool = False,
+        preview: bool = False,
+        replay: date | None = None,
     ) -> DatePlan:
         if self._started:
             raise RuntimeError("reopen for a new plan")
         self._started = True
-        if (
-            policy.table != "AccountHistory"
-            or policy.key != _KEY
-            or policy.refresh.column != _KEY[0]
-        ):
-            raise ValueError("unsupported account history mapping")
-        if type(rebootstrap) is not bool:
-            raise ValueError("rebootstrap must be a boolean")
-        identity = tuple(
-            _require_run_identity(value, name)
-            for name, value in (
-                ("job_id", job_id),
-                ("source_id", source_id),
-                ("database", database),
-            )
-        )
-        if identity != (job_id, source_id, database):
-            raise ValueError("ambiguous identity with surrounding whitespace")
-        scope = (*identity, _MAPPING, policy.to_json())
+        scope = _scope(policy, job_id, source_id, database, rebootstrap)
         db = self._db
         with _transaction(db):
-            previous, saved = self._prepare(scope, rebootstrap)
+            previous, saved = self._prepare(scope, rebootstrap, preview)
             checks = {}
             for day, at, deadline, charged, count, digest in saved:
                 if day in checks or deadline != _deadline(policy, day, at):
@@ -125,14 +169,38 @@ class HistoryWriter:
                 source_max=source_max,
                 coverage=Coverage(policy, previous, checks),
             )
-            if not plan.selected:
+            self._previous = previous
+            self._manual = replay is not None
+            if replay is not None:
+                if previous is None:
+                    raise ValueError("replay requires a completed seed")
+                if (
+                    type(replay) is not date
+                    or replay > as_of.date()
+                    or (plan.excluded_before and replay < plan.excluded_before)
+                ):
+                    raise ValueError("replay outside policy")
+                old = checks.get(replay)
+                # Manual replay never spends or refunds today's automatic quota.
+                charged = bool(old and old.charged and old.at.date() == as_of.date())
+                plan = replace(
+                    plan,
+                    selected=(DateCheck(replay, "manual", charged=charged),),
+                    deferred=(),
+                    excluded=(),
+                    history_remaining=max(
+                        0,
+                        (policy.refresh.history_dates_per_day or 0) - plan.history_used,
+                    ),
+                )
+            if not preview and not plan.selected:
                 self._complete(plan)
         self._policy = policy
         self._plan = plan
         self._pending = {item.day: item for item in plan.selected}
         return plan
 
-    def _prepare(self, scope, reset):
+    def _prepare(self, scope, reset, preview):
         db = self._db
         tables = {
             (s.lower(), t.lower())
@@ -141,30 +209,26 @@ class HistoryWriter:
             WHERE database_name=current_database()
         """).fetchall()
         }
-        db.execute(f"CREATE SCHEMA IF NOT EXISTS {self._schema}")
-        db.execute(f"""CREATE TABLE IF NOT EXISTS {self._target} (
-            "ReferenceDate" DATE NOT NULL, "AccountId" BIGINT NOT NULL,
-            "BalanceCents" BIGINT NOT NULL, PRIMARY KEY ("ReferenceDate","AccountId"))""")
-        columns = db.execute(f"DESCRIBE {self._target}").fetchall()
-        pk = db.execute("""SELECT constraint_column_names FROM duckdb_constraints()
-            WHERE database_name=current_database() AND lower(schema_name)='main'
-            AND lower(table_name)='accounthistory' AND constraint_type='PRIMARY KEY'""").fetchall()
-        if [c[:3] for c in columns] != [
-            ("ReferenceDate", "DATE", "NO"),
-            ("AccountId", "BIGINT", "NO"),
-            ("BalanceCents", "BIGINT", "NO"),
-        ] or pk != [(list(_KEY),)]:
-            raise ValueError("incompatible AccountHistory destination")
-        db.execute(f"""CREATE TABLE IF NOT EXISTS {self._binding} (
-            singleton BOOLEAN PRIMARY KEY CHECK(singleton),
-            job_id VARCHAR NOT NULL, source_id VARCHAR NOT NULL, source_database VARCHAR NOT NULL,
-            mapping VARCHAR NOT NULL, policy VARCHAR NOT NULL, completed_through DATE)""")
-        db.execute(f"""CREATE TABLE IF NOT EXISTS {self._units} (
-            reference_date DATE PRIMARY KEY, checked_at TIMESTAMPTZ NOT NULL,
-            next_deadline TIMESTAMPTZ, charged BOOLEAN NOT NULL,
-            source_count BIGINT NOT NULL, source_sha256 BLOB,
-            CHECK ((source_count=0 AND source_sha256 IS NULL) OR
-                   (source_count>0 AND source_sha256 IS NOT NULL AND octet_length(source_sha256)=32)))""")
+        if not preview:
+            db.execute(f"CREATE SCHEMA IF NOT EXISTS {self._schema}")
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {self._target} (
+                "ReferenceDate" DATE NOT NULL, "AccountId" BIGINT NOT NULL,
+                "BalanceCents" BIGINT NOT NULL, PRIMARY KEY ("ReferenceDate","AccountId"))""")
+        if not preview or ("main", "accounthistory") in tables:
+            self._validate_target()
+        if preview and ("tollipon", "history_binding") not in tables:
+            return None, []
+        if not preview:
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {self._binding} (
+                singleton BOOLEAN PRIMARY KEY CHECK(singleton),
+                job_id VARCHAR NOT NULL, source_id VARCHAR NOT NULL, source_database VARCHAR NOT NULL,
+                mapping VARCHAR NOT NULL, policy VARCHAR NOT NULL, completed_through DATE)""")
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {self._units} (
+                reference_date DATE PRIMARY KEY, checked_at TIMESTAMPTZ NOT NULL,
+                next_deadline TIMESTAMPTZ, charged BOOLEAN NOT NULL,
+                source_count BIGINT NOT NULL, source_sha256 BLOB,
+                CHECK ((source_count=0 AND source_sha256 IS NULL) OR
+                       (source_count>0 AND source_sha256 IS NOT NULL AND octet_length(source_sha256)=32)))""")
         bindings = db.execute(
             f"SELECT job_id,source_id,source_database,mapping,policy,completed_through FROM {self._binding}"
         ).fetchall()
@@ -175,15 +239,36 @@ class HistoryWriter:
                 return bindings[0][-1], db.execute(
                     f"SELECT * FROM {self._units}"
                 ).fetchall()
+        if preview:
+            return None, []
         db.execute(f"DELETE FROM {self._units}")
         db.execute(f"DELETE FROM {self._binding}")
         db.execute(f"INSERT INTO {self._binding} VALUES (true,?,?,?,?,?,NULL)", scope)
         return None, []
 
+    def _validate_target(self):
+        db = self._db
+        columns = db.execute(f"DESCRIBE {self._target}").fetchall()
+        pk = db.execute("""SELECT constraint_column_names FROM duckdb_constraints()
+            WHERE database_name=current_database() AND lower(schema_name)='main'
+            AND lower(table_name)='accounthistory' AND constraint_type='PRIMARY KEY'""").fetchall()
+        if [c[:3] for c in columns] != [
+            ("ReferenceDate", "DATE", "NO"),
+            ("AccountId", "BIGINT", "NO"),
+            ("BalanceCents", "BIGINT", "NO"),
+        ] or pk != [(list(_KEY),)]:
+            raise ValueError("incompatible AccountHistory destination")
+
     def _complete(self, plan):
         self._db.execute(
             f"UPDATE {self._binding} SET completed_through=?", [plan.as_of.date()]
         )
+
+    @property
+    def completed_through(self):
+        if self._manual or self._pending:
+            return self._previous
+        return self._plan.as_of.date()
 
     def saved(self, day: date) -> Summary | None:
         """None means never examined. Summary(0, None) means confirmed empty."""
@@ -220,16 +305,17 @@ class HistoryWriter:
         try:
             with _transaction(self._db):
                 if rows:
-                    self._db.executemany(
-                        f"""INSERT INTO {self._target} VALUES (?,?,?)
+                    self._db.execute(
+                        f"""INSERT INTO {self._target}
+                       SELECT unnest(?::DATE[]), unnest(?::BIGINT[]), unnest(?::BIGINT[])
                        ON CONFLICT ("ReferenceDate","AccountId") DO UPDATE
                        SET "BalanceCents"=excluded."BalanceCents" """,
-                        rows,
+                        list(zip(*rows)),
                     )
                 self._db.execute(
                     f"INSERT OR REPLACE INTO {self._units} VALUES (?,?,?,?,?,?)", values
                 )
-                if len(self._pending) == 1:
+                if len(self._pending) == 1 and not self._manual:
                     self._complete(self._plan)
         except BaseException:
             self._pending.clear()

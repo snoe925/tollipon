@@ -1,6 +1,6 @@
 # Table refresh policies
 
-**Available now.** Python table policies, optional JSON exchange and a deterministic in-memory date planner. The [DuckDB coverage store](history-controls.md) accepts complete units from a caller. Run `uv run python examples/account_history.py` from the repository root. The [roadmap](roadmap.md#4-table-refresh-policies) separates this work from the planned database integration. See [decision 0003](decisions/0003-refresh-policies.md) for the design.
+**Available now.** Python table policies, optional JSON exchange and a deterministic in-memory date planner. The [DuckDB coverage store](history-controls.md) accepts complete units from a caller. Run `uv run python examples/account_history.py` from the repository root. The [roadmap](roadmap.md#4-table-refresh-policies) tracks the [PostgreSQL comparison](freshness.md). See [decision 0003](decisions/0003-refresh-policies.md) for the design.
 
 ## Start in Python
 
@@ -57,9 +57,9 @@ Supply actual source date bounds, or two `None` values for an empty source. The 
 - `deferred` lists unfinished historical work blocked by quota. `excluded` lists dates skipped by a disabled tier. `excluded_before` reports the fixed cutoff without enumerating excluded history. Future early rotations outside the budget are neither overdue nor deferred.
 - `history_used` counts today's committed charges. `history_remaining` is projected after the proposed selection succeeds. `rotation_days` and `insufficient_capacity` compare a **fixed** historical set with the daily budget. They cannot guarantee a deadline for a growing source.
 
-### Planned database calls
+### Database calls
 
-The following T022 example describes future integration. The current planner reads neither connection nor file.
+Use an idle psycopg connection and a DuckDB file path. The supported mapping is exactly `public."AccountHistory"` with non-null `ReferenceDate DATE`, `AccountId BIGINT` and `BalanceCents BIGINT` in that order and a primary key on the first two columns. The reader rejects incompatible types, row-level security, inheritance and future dates. Only use an injected UTC `as_of` for tests. Normal calls take the PostgreSQL transaction time.
 
 ```python
 from tollipon import preview_table, sync_table
@@ -71,6 +71,10 @@ result = sync_table(source, target, **job)
 ```
 
 Preview is read-only, including when the file does not exist. It shows the proposed dates, reasons, limits and exclusions. Execution recomputes the plan under the writer lock against fresh state. A caller can use cron, a worker or an ordinary Python loop. One invocation does the work due at that time. A 15-minute goal requires sufficiently frequent calls and time to finish the work.
+
+Read `preview.selected` or `result.plan.selected` for reasons and deadlines. Both plans expose `excluded_before` as the exclusive end of the omitted interval. `None` means no lower bound. The result reports completed window, summaries, payload rows, upserts and newly emptied dates. A date upsert can include unchanged accounts. No operation propagates deletes.
+
+To check a single date after seeding, use `sync_table(source, target, replay=date(2026, 12, 3), **job)`. This explicit override can revisit disabled history inside the cutoff. It preserves automatic quota and leaves the completed window alone. For a deliberate policy or identity change, preview with `rebootstrap=True` and pass it once to sync. After interruption retry without this flag to resume. Earlier rows survive narrowing. See [restart rules](history-controls.md) and [measurements](freshness.md).
 
 ### Limited test replicas
 

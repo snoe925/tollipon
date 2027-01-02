@@ -16,7 +16,7 @@ The [step tests](../tests/integration/test_history_controls.py) check full and l
 
 ## Destination contract
 
-The internal [history writer](../src/tollipon/history.py) manages one fixed mapping in a file. T022 will supply a PostgreSQL reader. Acquire the writer before opening the snapshot and close the snapshot before releasing the writer. Call `start` once with stable identities, eligible bounds, policy and source view time. Reopen after any failure. Bindings include the source database and versioned mapping. A changed identity or policy requires explicit `rebootstrap=True`. This resets progress atomically while retaining rows, including any now outside the cutoff. Use a fresh file when those rows must be absent.
+The internal [history writer](../src/tollipon/history.py) manages one fixed mapping in a file. The [selective PostgreSQL reader](table-policies.md#database-calls) owns its snapshot. Acquire the writer before opening the snapshot and close the snapshot before releasing the writer. Call `start` once with stable identities, eligible bounds, policy and source view time. Reopen after any failure. Bindings include the source database and versioned mapping. A changed identity or policy requires explicit `rebootstrap=True`. This resets progress atomically while retaining rows, including any now outside the cutoff. Use a fresh file when those rows must be absent.
 
 - `tollipon.history_binding` persists even if no eligible data exists. A null completed window indicates an unfinished seed.
 - `tollipon.history_dates` holds the latest committed source count, digest, check time, deadline and charge per date. Today's charged checks give the spent UTC budget. An absent row means unknown. An empty check has count zero and no digest.
