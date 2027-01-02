@@ -92,7 +92,7 @@ def _control(pg, sql, path):
     }
 
 
-def _measure(pg, path, cutoff, at, data, replay=None):
+def _measure(pg, path, cutoff, at, data, replay=None, *, seed_batch_days=1):
     queries = []
     read = refresh._read
 
@@ -111,6 +111,7 @@ def _measure(pg, path, cutoff, at, data, replay=None):
             policy=policy,
             as_of=at,
             replay=replay,
+            seed_batch_days=seed_batch_days,
         )
         elapsed = perf_counter() - start
     with duckdb.connect(str(path), read_only=True) as db:
@@ -137,6 +138,7 @@ def _measure(pg, path, cutoff, at, data, replay=None):
         "payload_rows": result.payload_rows,
         "payload_bytes_est": 20 * result.payload_rows,
         "writes": result.rows_written,
+        "date_commits": result.date_commits,
         "excluded_rows": len(data) - len(eligible),
         "missing": len(missing),
         "stale": len(mismatches),

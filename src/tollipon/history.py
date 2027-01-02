@@ -276,6 +276,9 @@ class HistoryWriter:
 
     def apply(self, day: date, summary: Summary, rows: tuple[Row, ...] = ()) -> None:
         """Supply the complete payload only for changed, populated dates."""
+        self.apply_batch(((day, summary, rows),))
+
+    def _validate_unit(self, day, summary, rows):
         if day not in self._pending:
             raise ValueError("date is outside pending work")
         if type(summary) is not Summary:
@@ -294,7 +297,7 @@ class HistoryWriter:
                 raise ValueError("expected signed BIGINT")
             seen.add(account)
         at = self._plan.as_of
-        values = (
+        return (
             day,
             at,
             _deadline(self._policy, day, at),
@@ -302,6 +305,19 @@ class HistoryWriter:
             summary.count,
             summary.digest,
         )
+
+    def apply_batch(self, units: tuple[tuple[date, Summary, tuple[Row, ...]], ...]):
+        """Commit complete dates together. Only bootstrap may group multiple dates."""
+        if (
+            not units
+            or len(units) > 32
+            or (len(units) > 1 and not self._plan.bootstrap)
+        ):
+            raise ValueError("expected one refresh date or up to 32 seed dates")
+        if len({day for day, _, _ in units}) != len(units):
+            raise ValueError("duplicate date in batch")
+        metadata = [self._validate_unit(*unit) for unit in units]
+        rows = [row for _, _, payload in units for row in payload]
         try:
             with _transaction(self._db):
                 if rows:
@@ -312,16 +328,27 @@ class HistoryWriter:
                        SET "BalanceCents"=excluded."BalanceCents" """,
                         list(zip(*rows)),
                     )
-                self._db.execute(
-                    f"INSERT OR REPLACE INTO {self._units} VALUES (?,?,?,?,?,?)", values
-                )
-                if len(self._pending) == 1 and not self._manual:
+                if len(units) == 1:
+                    self._db.execute(
+                        f"INSERT OR REPLACE INTO {self._units} VALUES (?,?,?,?,?,?)",
+                        metadata[0],
+                    )
+                else:
+                    self._db.execute(
+                        f"""INSERT INTO {self._units}
+                        SELECT unnest(?::DATE[]), unnest(?::TIMESTAMPTZ[]),
+                               unnest(?::TIMESTAMPTZ[]), unnest(?::BOOLEAN[]),
+                               unnest(?::BIGINT[]), unnest(?::BLOB[])""",
+                        list(zip(*metadata)),
+                    )
+                if len(self._pending) == len(units) and not self._manual:
                     self._complete(self._plan)
         except BaseException:
             self._pending.clear()
             raise
-        del self._pending[day]
-        self._saved[day] = summary
+        for day, summary, _ in units:
+            del self._pending[day]
+            self._saved[day] = summary
 
 
 def _deadline(policy, day, at):

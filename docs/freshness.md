@@ -31,3 +31,20 @@ The harness independently compares typed destination rows to the known fixture a
 At scale 1 the seed has 2,552 rows across 729 populated dates. The unchanged 15-minute run checks eight dates and transfers zero payload rows. Clustered edits share one payload date. Scattered edits leave two stale values in the unrestricted replica. A backdated insert remains missing. The limited replica excludes the earlier insert. After a 14-day gap the daily correction is visible. Replaying the 120-day-old date fixes that correction alone and leaves the separate missing insert outstanding. Choose a full comparison when immediate detection of every correction matters.
 
 **Decision pending.** Review reads, elapsed time and acceptable omissions with the owner before adding insert or modification-time discovery. These results apply only to this PostgreSQL fixture.
+
+## Measure when a selective refresh becomes faster
+
+Run the [crossover sweep](../tests/integration/crossover.py) on a Docker host. The second command narrows the range and increases repeats.
+
+```sh
+uv run --locked python -m tests.integration.crossover
+uv run --locked python -m tests.integration.crossover --scales 8 12 16 20 24 --repeats 9
+```
+
+Include `[benchmark]` in a new PR title to run the default sweep once in a separate CI job. Regular pytest only runs small regression tests.
+
+Each scale uses a fresh PostgreSQL 17 container and the same 730-day distribution. The defaults range from 2,552 to 548,458 rows. The two fresh seeds use one and 32 dates per commit, respectively. Both replicas must match the fixture and each other’s date metadata. Seed elapsed times are single observations in fixed order, so the second may benefit from warmer caches. The date commit count excludes binding preparation.
+
+After one discarded warm-up pair, the harness alternates which operation runs first for five timed pairs. It compares a new full bulk copy against an unchanged eight-date refresh with persisted checkpoints. Each replica is verified outside timing. The JSON lines include elapsed milliseconds per pair, logical blocks from separate warm EXPLAIN runs, seed costs, and the number of pairs won by refresh. These elapsed times exclude the initial seeding cost. For a short-lived replica, include that cost when evaluating the overall savings.
+
+The final record brackets the last size where full copy wins or ties on median time and the next tested size where refresh wins and keeps winning. If one endpoint is missing, the output reports only the measured bound. Check individual pairs for noise and repeat near that interval. A different date distribution, network, storage or change rate can shift the result.

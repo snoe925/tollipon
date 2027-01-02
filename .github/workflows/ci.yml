@@ -156,3 +156,19 @@ jobs:
           grep -F "install Docker and ensure the docker command is on PATH" "${RUNNER_TEMP}/missing-docker.txt"
       - name: Non-integration subset works without Docker
         run: uv run python -m pytest -m "not integration"
+
+  crossover:
+    name: Account history crossover
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.title, '[benchmark]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv run --locked python -m tests.integration.crossover

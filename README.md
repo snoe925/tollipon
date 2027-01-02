@@ -29,6 +29,8 @@ uv run python examples/account_history.py
 
 The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. The [account-history controls and DuckDB store](docs/history-controls.md) are available for testing. Use [preview_table and sync_table](docs/table-policies.md#database-calls) for the fixed PostgreSQL account-history mapping. The [measurement guide](docs/freshness.md) explains how to compare reads and missed corrections.
 
+For larger initial copies, [group up to 32 dates per commit](docs/table-policies.md#group-commits-during-the-initial-copy) with `seed_batch_days=32`. Run the [optional benchmark](docs/freshness.md#measure-when-a-selective-refresh-becomes-faster) to compare full copies and selective refreshes at several table sizes.
+
 ## Development
 
 ### Prerequisites

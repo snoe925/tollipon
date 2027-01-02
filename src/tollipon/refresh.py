@@ -51,6 +51,7 @@ class RefreshResult:
     payload_rows: int
     rows_written: int
     emptied: tuple[date, ...]
+    date_commits: int = 0
 
 
 def _read(cur, sql, params):
@@ -121,7 +122,7 @@ def _summaries(cur, plan):
     return {day: Summary(count, digest) for day, count, digest in rows}
 
 
-def _apply(cur, writer, plan):
+def _apply(cur, writer, plan, seed_batch_days):
     summaries = _summaries(cur, plan)
     changed = [
         item.day
@@ -139,7 +140,10 @@ def _apply(cur, writer, plan):
         sql += ' AND "ReferenceDate" >= %s'
     sql += ' ORDER BY "ReferenceDate","AccountId"'
     fetched = 0
-    for group in batched(plan.selected, 32):
+    commits = 0
+    width = seed_batch_days if plan.bootstrap else 1
+    # Keep whole transactions inside the existing 32-date payload bound.
+    for group in batched(plan.selected, (32 // width) * width):
         dates = [
             item.day
             for item in group
@@ -153,10 +157,14 @@ def _apply(cur, writer, plan):
                 fetched += 1
             if any(len(rows) != summaries[day].count for day, rows in payload.items()):
                 raise ValueError("incomplete date payload")
-        for item in group:
-            writer.apply(
-                item.day, summaries[item.day], tuple(payload.get(item.day, ()))
+        for batch in batched(group, width):
+            writer.apply_batch(
+                tuple(
+                    (item.day, summaries[item.day], tuple(payload.get(item.day, ())))
+                    for item in batch
+                )
             )
+            commits += 1
     return RefreshResult(
         plan,
         writer.completed_through,
@@ -164,11 +172,21 @@ def _apply(cur, writer, plan):
         fetched,
         fetched,
         emptied,
+        commits,
     )
 
 
 def _run(
-    source, target, policy, job_id, source_id, as_of, replay, rebootstrap, preview
+    source,
+    target,
+    policy,
+    job_id,
+    source_id,
+    as_of,
+    replay,
+    rebootstrap,
+    preview,
+    seed_batch_days=1,
 ):
     _require_idle_source(source, action="preview_table" if preview else "sync_table")
     if replay is not None and rebootstrap:
@@ -204,7 +222,7 @@ def _run(
         if preview:
             return preview_history(target, **args)
         plan = writer.start(**args)
-        return _apply(cur, writer, plan)
+        return _apply(cur, writer, plan, seed_batch_days)
 
 
 def preview_table(
@@ -234,8 +252,24 @@ def sync_table(
     as_of: datetime | None = None,
     replay: date | None = None,
     rebootstrap: bool = False,
+    seed_batch_days: int = 1,
 ) -> RefreshResult:
-    """Refresh one snapshot. Supply as_of only for controlled test clocks."""
+    """Refresh one snapshot. Group 1–32 seed dates per commit, then one per refresh.
+
+    Supply as_of only for controlled test clocks. A failed seed group is retried
+    as a whole. Changing the group size never invalidates committed progress.
+    """
+    if type(seed_batch_days) is not int or not 1 <= seed_batch_days <= 32:
+        raise ValueError("seed_batch_days must be an integer from 1 to 32")
     return _run(
-        source, target, policy, job_id, source_id, as_of, replay, rebootstrap, False
+        source,
+        target,
+        policy,
+        job_id,
+        source_id,
+        as_of,
+        replay,
+        rebootstrap,
+        False,
+        seed_batch_days,
     )
