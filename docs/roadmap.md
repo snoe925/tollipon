@@ -70,4 +70,4 @@ The owner wants recent corrections checked within minutes, older data daily and 
 | [T025](../tasks/T025-modified-policy.md) | Modification time with tied values and overlap | T023 |
 | [T026](../tasks/T026-combined-discovery.md) | Combine signals under an explicit write policy | T024, T025 |
 
-**Next steps.** T020 needs a Docker host. T021 can use file-backed DuckDB once T019 lands. Follow the [claim process](task-format.md) and keep logically related changes together for review and CI. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.
+**Next steps.** [Issue #36](https://github.com/snoe925/tollipon/issues/36) groups the [T020 controls and T021 coverage store](history-controls.md). T022 connects them to the source reader. Follow the [claim process](task-format.md) and keep logically related changes together for review and CI. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.

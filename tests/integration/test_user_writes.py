@@ -59,6 +59,12 @@ def _normalize_sql(sql: str) -> str:
 
 _ALLOWED_NON_MUTATING_SQL = frozenset(
     {
+        _normalize_sql("""
+SELECT 1 FROM duckdb_tables()
+WHERE database_name = current_database() AND lower(schema_name) = 'tollipon'
+AND lower(table_name) IN ('target_bindings', 'source_ranges', 'history_binding', 'history_dates')
+LIMIT 1
+        """),
         _normalize_sql(_BASELINE_CREATE_SQL),
         _normalize_sql(_BASELINE_SELECT_SQL),
     }

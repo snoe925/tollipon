@@ -6,7 +6,7 @@ Tollipon is a project for one-way database migration and replication. The source
 
 ## How incremental replication works
 
-Use separate DuckDB files for the full-scan and incremental examples. A baseline write into a managed replica can leave its saved progress stale.
+Use separate DuckDB files for the full-scan and incremental examples. `sync_users` raises `ManagedDestinationError` before writing to a file with range or date metadata.
 
 1. Ask the source database for a SHA-256 digest and row count for each primary-key range.
 2. Compare those summaries with the last source summaries applied to this replica.
@@ -27,7 +27,7 @@ Define a table's date tiers directly in Python. Run the [account history example
 uv run python examples/account_history.py
 ```
 
-The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. Database-backed date refreshes are planned for T022.
+The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. The [account-history controls and DuckDB store](docs/history-controls.md) are available for testing. T022 will connect the planner to selective PostgreSQL reads.
 
 ## Development
 
@@ -99,7 +99,7 @@ That command starts a disposable SQL Server 2022 container with a pinned image d
 
 ### Planned work
 
-- [Account history](docs/roadmap.md#4-table-refresh-policies) fixtures, durable coverage and selective database reads
+- [Account history](docs/roadmap.md#4-table-refresh-policies) selective database reads and performance measurements
 - [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
 - Later audit and range experiments
 

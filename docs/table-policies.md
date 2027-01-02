@@ -1,6 +1,6 @@
 # Table refresh policies
 
-**Available now.** Python table policies, optional JSON exchange and a deterministic in-memory date planner. Run `uv run python examples/account_history.py` from the repository root. The [roadmap](roadmap.md#4-table-refresh-policies) separates this work from the planned database integration. See [decision 0003](decisions/0003-refresh-policies.md) for the design.
+**Available now.** Python table policies, optional JSON exchange and a deterministic in-memory date planner. The [DuckDB coverage store](history-controls.md) accepts complete units from a caller. Run `uv run python examples/account_history.py` from the repository root. The [roadmap](roadmap.md#4-table-refresh-policies) separates this work from the planned database integration. See [decision 0003](decisions/0003-refresh-policies.md) for the design.
 
 ## Start in Python
 
