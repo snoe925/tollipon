@@ -52,7 +52,7 @@ Run real SQL Server 2019 compatibility acceptance after T004 before claiming 201
 
 ## 4. Table refresh policies
 
-Start with [decision 0003](decisions/0003-refresh-policies.md) and the [Python example and timing contract](table-policies.md). The first batch delivers the policy API and in-memory planner. Database access and durable progress belong to later tasks.
+Start with [decision 0003](decisions/0003-refresh-policies.md) and the [Python example and timing contract](table-policies.md). The first batch delivers the policy API and in-memory planner. T020–T023 add controls, persistence, selective reads and a reproducible comparison.
 
 The owner wants recent corrections checked within minutes, older data daily and history on a longer interval. Prove this first on PostgreSQL to DuckDB with a composite account key. Let Python callers choose their policy directly. Keep JSON exchange optional.
 
@@ -70,4 +70,4 @@ The owner wants recent corrections checked within minutes, older data daily and 
 | [T025](../tasks/T025-modified-policy.md) | Modification time with tied values and overlap | T023 |
 | [T026](../tasks/T026-combined-discovery.md) | Combine signals under an explicit write policy | T024, T025 |
 
-**Next steps.** [Issue #36](https://github.com/snoe925/tollipon/issues/36) groups the [T020 controls and T021 coverage store](history-controls.md). T022 connects them to the source reader. Follow the [claim process](task-format.md) and keep logically related changes together for review and CI. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.
+**Next steps.** [Issue #36](https://github.com/snoe925/tollipon/issues/36) groups the [T020 controls and T021 coverage store](history-controls.md). [Issue #38](https://github.com/snoe925/tollipon/issues/38) combines T022 and [T023 measurements](freshness.md). The owner decision on further signals is pending. Follow the [claim process](task-format.md) and keep logically related changes together for review and CI. Review T023 evidence with the owner before opening T024 or T025. T026 requires a concrete use case. Keep the SQL Server path separate until its own acceptance runs.

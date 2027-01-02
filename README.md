@@ -19,7 +19,7 @@ Tollipon leaves destination-only rows in place. Direct edits to a replica can es
 
 See the [design decision](docs/decisions/0001-one-way-replication.md), [checkpoint contract](docs/source-checkpoints.md) and [agent roadmap](docs/roadmap.md).
 
-## Plan refreshes in Python
+## Refresh account history in Python
 
 Define a table's date tiers directly in Python. Run the [account history example](examples/account_history.py) to simulate which dates are due on a 730-day table, including a daily budget for older corrections.
 
@@ -27,7 +27,7 @@ Define a table's date tiers directly in Python. Run the [account history example
 uv run python examples/account_history.py
 ```
 
-The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. The [account-history controls and DuckDB store](docs/history-controls.md) are available for testing. T022 will connect the planner to selective PostgreSQL reads.
+The [policy and planner](docs/table-policies.md) take immutable Python values and a supplied clock. JSON exchange is optional. The example simulates successful checks in memory and requires no Docker. The [account-history controls and DuckDB store](docs/history-controls.md) are available for testing. Use [preview_table and sync_table](docs/table-policies.md#database-calls) for the fixed PostgreSQL account-history mapping. The [measurement guide](docs/freshness.md) explains how to compare reads and missed corrections.
 
 ## Development
 
@@ -99,7 +99,7 @@ That command starts a disposable SQL Server 2022 container with a pinned image d
 
 ### Planned work
 
-- [Account history](docs/roadmap.md#4-table-refresh-policies) selective database reads and performance measurements
+- [Account history](docs/roadmap.md#4-table-refresh-policies) owner review of selective reads and delayed corrections
 - [T014](tasks/T014-sqlserver-ranges.md): SQL Server source summaries
 - Later audit and range experiments
 

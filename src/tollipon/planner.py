@@ -34,7 +34,7 @@ class DateCheck:
     """One candidate. Only charge a budgeted check after a successful commit."""
 
     day: date
-    reason: Literal["seed", "new", "due", "overdue", "catch_up", "rotate"]
+    reason: Literal["seed", "new", "due", "overdue", "catch_up", "rotate", "manual"]
     deadline: datetime | None = None
     charged: bool = False
 

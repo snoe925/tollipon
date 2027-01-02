@@ -290,3 +290,49 @@ def test_unmanaged_baseline_and_writer_spy(tmp_path, monkeypatch):
     assert users.sync_users(source, path).inserted == 4
     assert users.sync_users(source, path).unchanged == 4
     assert not spy.unexpected_mutations()
+
+
+def test_preview_and_manual_replay_preserve_automatic_quota(path):
+    seed(path)
+    later = NOW + 54 * DAY
+    with history_writer(path) as w:
+        plan = start(w, as_of=later)
+        day = next(item.day for item in plan.selected if item.charged)
+        w.apply(day, EMPTY)
+    before = path.read_bytes()
+    args = {
+        "job_id": "job",
+        "source_id": "logical",
+        "database": "test",
+        "as_of": later,
+        "source_min": OLD,
+        "source_max": D,
+    }
+    replay = history.preview_history(path, POLICY, **args, replay=day)
+    assert path.read_bytes() == before
+    assert replay.history_used == 1 and replay.history_remaining == 24
+    with history_writer(path) as w:
+        assert w.start(POLICY, **args, replay=day) == replay
+        w.apply(day, ONE, ((day, BIG, 7),))
+    again = history.preview_history(path, POLICY, **args)
+    assert again.history_used == 1
+    assert day not in {item.day for item in again.selected}
+    assert state(path)[2] == D
+
+
+def test_preview_does_not_create_progress_on_an_unmanaged_file(path):
+    args = {
+        "job_id": "job",
+        "source_id": "logical",
+        "database": "test",
+        "as_of": NOW,
+        "source_min": OLD,
+        "source_max": D,
+    }
+    plan = history.preview_history(path, POLICY, **args)
+    assert plan.bootstrap and not path.exists()
+    with duckdb.connect(str(path)) as db:
+        db.execute("CREATE TABLE other(id INTEGER)")
+    before = path.read_bytes()
+    assert history.preview_history(path, POLICY, **args) == plan
+    assert path.read_bytes() == before
