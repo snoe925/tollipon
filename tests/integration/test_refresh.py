@@ -270,3 +270,38 @@ def test_freshness_evidence(pg_source, tmp_path, capsys):
     assert phases["large_gap"]["selected"]["old_correction_stale"]
     assert phases["large_gap"]["limited"]["stale"] == 0
     assert phases["historical_replay"]["selected"]["stale"] == 0
+
+
+def test_seed_groups_resume_after_lost_ack(pg_source, tmp_path, monkeypatch):
+    data = expected()
+    seed_history(pg_source, data)
+    path = tmp_path / "batched.duckdb"
+    reference = tmp_path / "one.duckdb"
+    baseline = sync_table(pg_source, reference, **JOB, as_of=NOW)
+    assert baseline.date_commits == 43
+    transaction = history._transaction
+
+    @contextmanager
+    def lose_first_group(db):
+        with transaction(db):
+            yield
+        if (
+            db.execute("SELECT count(*) FROM tollipon.history_dates").fetchone()[0]
+            == 32
+        ):
+            raise OSError("lost ack")
+
+    with monkeypatch.context() as m, pytest.raises(OSError, match="lost ack"):
+        m.setattr(history, "_transaction", lose_first_group)
+        sync_table(pg_source, path, **JOB, as_of=NOW, seed_batch_days=32)
+    rows, units, window = inspect(path)
+    assert len(units) == 32 and window is None
+    assert rows == {k: v for k, v in data.items() if k[0] in units}
+    resumed = sync_table(pg_source, path, **JOB, as_of=NOW, seed_batch_days=7)
+    assert resumed.summary_rows == 11 and resumed.date_commits == 2
+    assert resumed.rows_written + len(rows) == baseline.rows_written
+    assert inspect(path) == inspect(reference)
+    unchanged = sync_table(
+        pg_source, path, **JOB, as_of=NOW + 15 * MIN, seed_batch_days=32
+    )
+    assert unchanged.rows_written == 0 and unchanged.date_commits == 8

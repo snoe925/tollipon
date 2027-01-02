@@ -76,6 +76,17 @@ Read `preview.selected` or `result.plan.selected` for reasons and deadlines. Bot
 
 To check a single date after seeding, use `sync_table(source, target, replay=date(2026, 12, 3), **job)`. This explicit override can revisit disabled history inside the cutoff. It preserves automatic quota and leaves the completed window alone. For a deliberate policy or identity change, preview with `rebootstrap=True` and pass it once to sync. After interruption retry without this flag to resume. Earlier rows survive narrowing. See [restart rules](history-controls.md) and [measurements](freshness.md).
 
+### Group commits during the initial copy
+
+```python
+result = sync_table(source, target, **job, seed_batch_days=32)
+print(result.date_commits)
+```
+
+The default commits one complete date at a time. A positive integer through 32 groups dates in planner order during initial copy or rebootstrap. Each group writes its rows and individual checkpoints in one transaction. A 730-date seed at width 32 needs 23 date commits. This count excludes binding setup. The final group also completes the window. A failed transaction leaves the group pending, so larger groups can require more retry work. Reopen after a lost acknowledgment. You may change the width on retry without resetting coverage.
+
+Each later automatic or manual check still commits one date at a time. The width controls transactions independently of the daily history budget. Dates can contain many rows, so consider peak memory as well as commit cost. See the [timing sweep](freshness.md#measure-when-a-selective-refresh-becomes-faster).
+
 ### Limited test replicas
 
 By default the initial copy includes all available history. For a smaller test replica, choose the earliest `ReferenceDate` to include.
