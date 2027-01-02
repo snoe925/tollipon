@@ -1,4 +1,4 @@
-"""Read-only PostgreSQL snapshots shared by the two fixed policy mappings."""
+"""Read-only PostgreSQL snapshots shared by the fixed policy mappings."""
 
 from contextlib import contextmanager
 
@@ -18,6 +18,13 @@ WHERE c.oid=%s::regclass AND c.relkind='r'
 ORDER BY a.attnum
 """
 _COLUMNS = {
+    "AccountChange": [
+        (1, "ReferenceDate", "date", True, [1, 2]),
+        (2, "AccountId", "bigint", True, [1, 2]),
+        (3, "BalanceCents", "bigint", True, [1, 2]),
+        (4, "EventId", "bigint", True, [1, 2]),
+        (5, "ModifiedAt", "timestamp with time zone", True, [1, 2]),
+    ],
     "AccountHistory": [
         (1, "ReferenceDate", "date", True, [1, 2]),
         (2, "AccountId", "bigint", True, [1, 2]),

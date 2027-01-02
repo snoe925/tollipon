@@ -162,7 +162,8 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       (contains(github.event.pull_request.title, '[benchmark]') ||
-       contains(github.event.pull_request.title, '[updates]'))
+       contains(github.event.pull_request.title, '[updates]') ||
+       contains(github.event.pull_request.title, '[signals]'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -178,3 +179,5 @@ jobs:
         run: uv run --locked python -m tests.integration.crossover
       - if: contains(github.event.pull_request.title, '[updates]')
         run: uv run --locked python -m tests.integration.update_load
+      - if: contains(github.event.pull_request.title, '[signals]')
+        run: uv run --locked python -m tests.integration.signals

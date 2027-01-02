@@ -87,10 +87,128 @@ class InsertsOnly:
     overlap_ids: int = 0
 
     def __post_init__(self) -> None:
+        _validate_id(self.column, self.overlap_ids)
+
+
+def _validate_id(column, overlap):
+    _identifier(column)
+    _integer(overlap, "overlap_ids", 0)
+    if overlap > 2**64:
+        raise ValueError("overlap exceeds the signed BIGINT domain")
+
+
+@dataclass(frozen=True, slots=True)
+class ByModified:
+    """Upsert changes since the previous source clock, including optional overlap."""
+
+    column: str
+    overlap: timedelta = timedelta(0)
+
+    def __post_init__(self):
         _identifier(self.column)
-        _integer(self.overlap_ids, "overlap_ids", 0)
-        if self.overlap_ids > 2**64:
-            raise ValueError("overlap exceeds the signed BIGINT domain")
+        if type(self.overlap) is not timedelta or self.overlap < timedelta(0):
+            raise ValueError("overlap must be a nonnegative timedelta")
+
+
+@dataclass(frozen=True, slots=True)
+class ById:
+    """Discover keys by insertion ID. Carries no write semantics."""
+
+    column: str
+    overlap_ids: int = 0
+
+    def __post_init__(self):
+        _validate_id(self.column, self.overlap_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class RecentDates:
+    column: str
+    days: int
+
+    def __post_init__(self):
+        _identifier(self.column)
+        _integer(self.days, "days", 1)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Combined:
+    modified: ByModified
+    ids: ById
+    recent: RecentDates
+    on_conflict: str
+
+    def __post_init__(self):
+        if (type(self.modified), type(self.ids), type(self.recent)) != (
+            ByModified,
+            ById,
+            RecentDates,
+        ):
+            raise TypeError("combine ByModified, ById and RecentDates discovery rules")
+        if self.on_conflict != "upsert":
+            raise ValueError("combined discovery requires explicit upsert")
+
+
+def _encode(rule):
+    if isinstance(rule, Combined):
+        return {
+            "kind": "combined",
+            "modified": _encode(rule.modified),
+            "ids": _encode(rule.ids),
+            "recent": _encode(rule.recent),
+            "on_conflict": rule.on_conflict,
+        }
+    if isinstance(rule, ByModified):
+        return {
+            "kind": "modified",
+            "column": rule.column,
+            "overlap_us": rule.overlap // timedelta(microseconds=1),
+        }
+    if isinstance(rule, RecentDates):
+        return {"kind": "recent", "column": rule.column, "days": rule.days}
+    if isinstance(rule, (ById, InsertsOnly)):
+        return {
+            "kind": "id" if isinstance(rule, ById) else "inserts_only",
+            "column": rule.column,
+            "overlap_ids": rule.overlap_ids,
+        }
+    return {
+        "kind": "date",
+        "column": rule.column,
+        "history_start": rule.history_start.isoformat() if rule.history_start else None,
+        "history_dates_per_day": rule.history_dates_per_day,
+        "tiers": [
+            {
+                "through_day": t.through_day,
+                "every_seconds": t.every // _SECOND if t.every else None,
+            }
+            for t in rule.tiers
+        ],
+    }
+
+
+def _modified(obj):
+    _fields(obj, {"kind", "column", "overlap_us"})
+    us = obj["overlap_us"]
+    _integer(us, "overlap_us", 0)
+    if obj["kind"] != "modified" or us > timedelta.max // timedelta(microseconds=1):
+        raise ValueError("invalid modification rule")
+    return ByModified(obj["column"], timedelta(microseconds=us))
+
+
+def _combined(obj):
+    _fields(obj, {"kind", "modified", "ids", "recent", "on_conflict"})
+    ids, recent = obj["ids"], obj["recent"]
+    _fields(ids, {"kind", "column", "overlap_ids"})
+    _fields(recent, {"kind", "column", "days"})
+    if ids["kind"] != "id" or recent["kind"] != "recent":
+        raise ValueError("expected ID and date discovery")
+    return Combined(
+        modified=_modified(obj["modified"]),
+        ids=ById(ids["column"], ids["overlap_ids"]),
+        recent=RecentDates(recent["column"], recent["days"]),
+        on_conflict=obj["on_conflict"],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +217,7 @@ class TablePolicy:
 
     table: str
     key: tuple[str, ...]
-    refresh: ByDate | InsertsOnly
+    refresh: ByDate | InsertsOnly | ByModified | Combined
 
     def __post_init__(self) -> None:
         _identifier(self.table)
@@ -109,8 +227,8 @@ class TablePolicy:
             _identifier(name)
         if len(set(self.key)) != len(self.key):
             raise ValueError("duplicate key column")
-        if type(self.refresh) not in (ByDate, InsertsOnly):
-            raise ValueError("expected ByDate or InsertsOnly")
+        if type(self.refresh) not in (ByDate, InsertsOnly, ByModified, Combined):
+            raise ValueError("unsupported table refresh policy")
 
     def to_json(self) -> str:
         """Canonical, versioned policy identity. No run state is included."""
@@ -119,27 +237,7 @@ class TablePolicy:
             "version": 1,
             "table": self.table,
             "key": self.key,
-            "refresh": {
-                "kind": "inserts_only",
-                "column": rule.column,
-                "overlap_ids": rule.overlap_ids,
-            }
-            if isinstance(rule, InsertsOnly)
-            else {
-                "kind": "date",
-                "column": rule.column,
-                "history_start": rule.history_start.isoformat()
-                if rule.history_start
-                else None,
-                "history_dates_per_day": rule.history_dates_per_day,
-                "tiers": [
-                    {
-                        "through_day": t.through_day,
-                        "every_seconds": t.every // _SECOND if t.every else None,
-                    }
-                    for t in rule.tiers
-                ],
-            },
+            "refresh": _encode(rule),
         }
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -151,10 +249,13 @@ class TablePolicy:
         if type(data["version"]) is not int or data["version"] != 1:
             raise ValueError("unsupported policy version")
         rule = data["refresh"]
-        if isinstance(rule, dict) and rule.get("kind") == "inserts_only":
+        if type(data["key"]) is not list or not isinstance(rule, dict):
+            raise ValueError("expected a key array and refresh object")
+        if rule.get("kind") in ("modified", "combined"):
+            decoded = _modified(rule) if rule["kind"] == "modified" else _combined(rule)
+            return cls(data["table"], tuple(data["key"]), decoded)
+        if rule.get("kind") == "inserts_only":
             _fields(rule, {"kind", "column"}, {"overlap_ids"})
-            if type(data["key"]) is not list:
-                raise ValueError("key must be an array")
             return cls(
                 data["table"],
                 tuple(data["key"]),
@@ -167,7 +268,7 @@ class TablePolicy:
         )
         if rule["kind"] != "date":
             raise ValueError("unsupported refresh kind")
-        if type(data["key"]) is not list or type(rule["tiers"]) is not list:
+        if type(rule["tiers"]) is not list:
             raise ValueError("key and tiers must be arrays")
         raw_start = rule.get("history_start")
         start = None

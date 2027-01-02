@@ -35,6 +35,10 @@ For larger initial copies, [group up to 32 dates per commit](docs/table-policies
 
 Use [InsertsOnly](docs/insert-only.md) for PostgreSQL LedgerEvent rows keyed by an increasing BIGINT. Each DuckDB replica saves its source maximum. A configurable overlap can catch late commits close to that maximum. Existing rows keep their values. For mutable tables, see the [update benchmark](docs/freshness.md#measure-edits-across-dates).
 
+## Find scattered corrections
+
+Use [ByModified or Combined](docs/change-discovery.md) for the PostgreSQL AccountChange mapping. Timestamp discovery can locate old edits without checking every date. The combined option adds increasing IDs and recent date checks, then upserts each matching composite key once. A stale timestamp outside both safety checks can still be missed.
+
 ## Development
 
 ### Prerequisites

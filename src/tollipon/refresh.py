@@ -8,10 +8,11 @@ from pathlib import Path
 
 import psycopg
 
+from .changes import ChangePlan, ChangeResult, run_changes
 from .events import InsertPlan, InsertResult, run_events
 from .history import Summary, history_writer, preview_history
 from .planner import DatePlan
-from .policies import InsertsOnly, TablePolicy
+from .policies import ByModified, Combined, InsertsOnly, TablePolicy
 from .snapshot import table_snapshot
 from .users import _require_idle_source
 
@@ -169,6 +170,12 @@ def _run(
         raise ValueError("cannot combine replay with rebootstrap")
     if type(policy) is not TablePolicy:
         raise TypeError("expected a TablePolicy")
+    if isinstance(policy.refresh, (ByModified, Combined)):
+        if replay is not None or seed_batch_days != 1:
+            raise ValueError("date replay and batching require ByDate")
+        return run_changes(
+            source, target, policy, job_id, source_id, as_of, rebootstrap, preview
+        )
     if isinstance(policy.refresh, InsertsOnly):
         if as_of is not None or replay is not None or seed_batch_days != 1:
             raise ValueError("date options do not apply to InsertsOnly")
@@ -217,7 +224,7 @@ def preview_table(
     as_of: datetime | None = None,
     replay: date | None = None,
     rebootstrap: bool = False,
-) -> DatePlan | InsertPlan:
+) -> DatePlan | InsertPlan | ChangePlan:
     """Inspect eligible bounds and saved progress without creating a replica."""
     return _run(
         source, target, policy, job_id, source_id, as_of, replay, rebootstrap, True
@@ -235,7 +242,7 @@ def sync_table(
     replay: date | None = None,
     rebootstrap: bool = False,
     seed_batch_days: int = 1,
-) -> RefreshResult | InsertResult:
+) -> RefreshResult | InsertResult | ChangeResult:
     """Refresh one snapshot. Insert-only runs commit the entire ID interval once.
 
     ByDate can group 1–32 seed dates per commit, then one per refresh.
