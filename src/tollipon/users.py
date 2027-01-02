@@ -51,7 +51,7 @@ UserRow = tuple[int, str, str | None, bool]
 _MANAGED_SQL = """
 SELECT 1 FROM duckdb_tables()
 WHERE database_name = current_database() AND lower(schema_name) = 'tollipon'
-AND lower(table_name) IN ('target_bindings', 'source_ranges', 'history_binding', 'history_dates')
+AND lower(table_name) IN ('target_bindings', 'source_ranges', 'history_binding', 'history_dates', 'event_binding')
 LIMIT 1
 """.strip()
 

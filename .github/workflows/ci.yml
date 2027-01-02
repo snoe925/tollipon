@@ -158,8 +158,11 @@ jobs:
         run: uv run python -m pytest -m "not integration"
 
   crossover:
-    name: Account history crossover
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.title, '[benchmark]')
+    name: Account history benchmarks
+    if: >-
+      github.event_name == 'pull_request' &&
+      (contains(github.event.pull_request.title, '[benchmark]') ||
+       contains(github.event.pull_request.title, '[updates]'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -171,4 +174,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
-      - run: uv run --locked python -m tests.integration.crossover
+      - if: contains(github.event.pull_request.title, '[benchmark]')
+        run: uv run --locked python -m tests.integration.crossover
+      - if: contains(github.event.pull_request.title, '[updates]')
+        run: uv run --locked python -m tests.integration.update_load

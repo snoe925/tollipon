@@ -164,6 +164,8 @@ def plan_dates(
     Only completed checks count. Dates outside the cutoff stay implicit.
     Deferred contains pending work, never speculative early rotations.
     """
+    if not isinstance(policy.refresh, ByDate):
+        raise TypeError("plan_dates requires a ByDate policy")
     as_of = _utc(as_of)
     today = as_of.date()
     if coverage is None:

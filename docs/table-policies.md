@@ -59,7 +59,7 @@ Supply actual source date bounds, or two `None` values for an empty source. The 
 
 ### Database calls
 
-Use an idle psycopg connection and a DuckDB file path. The supported mapping is exactly `public."AccountHistory"` with non-null `ReferenceDate DATE`, `AccountId BIGINT` and `BalanceCents BIGINT` in that order and a primary key on the first two columns. The reader rejects incompatible types, row-level security, inheritance and future dates. Only use an injected UTC `as_of` for tests. Normal calls take the PostgreSQL transaction time.
+Use an idle psycopg connection and a DuckDB file path. The supported date mapping is exactly `public."AccountHistory"` with non-null `ReferenceDate DATE`, `AccountId BIGINT` and `BalanceCents BIGINT` in that order and a primary key on the first two columns. The reader rejects incompatible types, row-level security, inheritance and future dates. Only use an injected UTC `as_of` for tests. Normal calls take the PostgreSQL transaction time.
 
 ```python
 from tollipon import preview_table, sync_table
@@ -156,7 +156,7 @@ Report the frozen source time, last completed window, dates due, checked, deferr
 
 ## Other owner choices
 
-These are later proposals. Keep them out of the first date experiment.
+[Insert-only replication](insert-only.md) is available for the fixed LedgerEvent mapping. Modification time and combined discovery remain proposals.
 
 | Python choice | Action | Known omission |
 |---|---|---|

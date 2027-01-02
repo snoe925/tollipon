@@ -80,12 +80,26 @@ class ByDate:
 
 
 @dataclass(frozen=True, slots=True)
+class InsertsOnly:
+    """Reread the last N integer values ending at the saved source maximum."""
+
+    column: str
+    overlap_ids: int = 0
+
+    def __post_init__(self) -> None:
+        _identifier(self.column)
+        _integer(self.overlap_ids, "overlap_ids", 0)
+        if self.overlap_ids > 2**64:
+            raise ValueError("overlap exceeds the signed BIGINT domain")
+
+
+@dataclass(frozen=True, slots=True)
 class TablePolicy:
     """Ordered key and selection rules for one table, without credentials or state."""
 
     table: str
     key: tuple[str, ...]
-    refresh: ByDate
+    refresh: ByDate | InsertsOnly
 
     def __post_init__(self) -> None:
         _identifier(self.table)
@@ -95,8 +109,8 @@ class TablePolicy:
             _identifier(name)
         if len(set(self.key)) != len(self.key):
             raise ValueError("duplicate key column")
-        if type(self.refresh) is not ByDate:
-            raise ValueError("refresh must be a ByDate policy")
+        if type(self.refresh) not in (ByDate, InsertsOnly):
+            raise ValueError("expected ByDate or InsertsOnly")
 
     def to_json(self) -> str:
         """Canonical, versioned policy identity. No run state is included."""
@@ -106,6 +120,12 @@ class TablePolicy:
             "table": self.table,
             "key": self.key,
             "refresh": {
+                "kind": "inserts_only",
+                "column": rule.column,
+                "overlap_ids": rule.overlap_ids,
+            }
+            if isinstance(rule, InsertsOnly)
+            else {
                 "kind": "date",
                 "column": rule.column,
                 "history_start": rule.history_start.isoformat()
@@ -125,12 +145,21 @@ class TablePolicy:
 
     @classmethod
     def from_json(cls, text: str) -> "TablePolicy":
-        """Decode only version 1 date policies using the Python validators."""
+        """Decode version 1 policies using the Python validators."""
         data = json.loads(text, object_pairs_hook=_unique_fields)
         _fields(data, {"version", "table", "key", "refresh"})
         if type(data["version"]) is not int or data["version"] != 1:
             raise ValueError("unsupported policy version")
         rule = data["refresh"]
+        if isinstance(rule, dict) and rule.get("kind") == "inserts_only":
+            _fields(rule, {"kind", "column"}, {"overlap_ids"})
+            if type(data["key"]) is not list:
+                raise ValueError("key must be an array")
+            return cls(
+                data["table"],
+                tuple(data["key"]),
+                InsertsOnly(rule["column"], rule.get("overlap_ids", 0)),
+            )
         _fields(
             rule,
             {"kind", "column", "tiers"},

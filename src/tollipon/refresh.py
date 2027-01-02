@@ -1,4 +1,4 @@
-"""Selective PostgreSQL to DuckDB refresh for the fixed AccountHistory mapping."""
+"""Selective PostgreSQL to DuckDB refresh for the fixed policy mappings."""
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -7,25 +7,16 @@ from itertools import batched
 from pathlib import Path
 
 import psycopg
-from psycopg.rows import tuple_row
 
+from .events import InsertPlan, InsertResult, run_events
 from .history import Summary, history_writer, preview_history
 from .planner import DatePlan
-from .policies import TablePolicy
-from .users import UnsupportedSchemaError, _require_idle_source
+from .policies import InsertsOnly, TablePolicy
+from .snapshot import table_snapshot
+from .users import _require_idle_source
 
 _TABLE = 'public."AccountHistory"'
 _COLUMNS = '"ReferenceDate", "AccountId", "BalanceCents"'
-_SCHEMA = """
-SELECT a.attnum, a.attname, a.atttypid::regtype::text, a.attnotnull,
-       p.conkey
-FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
-JOIN pg_constraint p ON p.conrelid=c.oid AND p.contype='p'
-WHERE c.oid='public."AccountHistory"'::regclass AND c.relkind='r'
-  AND NOT c.relrowsecurity AND NOT c.relhassubclass
-  AND NOT p.condeferrable AND a.attnum>0 AND NOT a.attisdropped
-ORDER BY a.attnum
-"""
 # Explicit outer rows distinguish a verified empty day from a missing answer.
 _SUMMARIES = """
 SELECT requested.day, coalesce(s.n,0), s.digest
@@ -60,22 +51,7 @@ def _read(cur, sql, params):
 
 @contextmanager
 def _snapshot(source, policy, as_of, replay):
-    with source.transaction(), source.cursor(row_factory=tuple_row) as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        cur.execute("SET LOCAL search_path = pg_catalog")
-        cur.execute("SET LOCAL TIME ZONE 'UTC'")
-        cur.execute('LOCK TABLE ONLY public."AccountHistory" IN ACCESS SHARE MODE')
-        database, clock = cur.execute(
-            "SELECT current_database(), transaction_timestamp()"
-        ).fetchone()
-        if cur.execute(_SCHEMA).fetchall() != [
-            (1, "ReferenceDate", "date", True, [1, 2]),
-            (2, "AccountId", "bigint", True, [1, 2]),
-            (3, "BalanceCents", "bigint", True, [1, 2]),
-        ]:
-            raise UnsupportedSchemaError(
-                "expected AccountHistory DATE, BIGINT, BIGINT with composite key"
-            )
+    with table_snapshot(source, "AccountHistory") as (cur, database, clock):
         at = clock.astimezone(UTC) if as_of is None else as_of
         if type(at) is not datetime or at.utcoffset() != timedelta(0):
             raise ValueError("expected UTC source view time")
@@ -193,6 +169,12 @@ def _run(
         raise ValueError("cannot combine replay with rebootstrap")
     if type(policy) is not TablePolicy:
         raise TypeError("expected a TablePolicy")
+    if isinstance(policy.refresh, InsertsOnly):
+        if as_of is not None or replay is not None or seed_batch_days != 1:
+            raise ValueError("date options do not apply to InsertsOnly")
+        return run_events(
+            source, target, policy, job_id, source_id, rebootstrap, preview
+        )
     # Validate boundaries before opening a new file. The actual snapshot must
     # start after ownership, even on a fresh replica.
     start = policy.refresh.history_start
@@ -235,7 +217,7 @@ def preview_table(
     as_of: datetime | None = None,
     replay: date | None = None,
     rebootstrap: bool = False,
-) -> DatePlan:
+) -> DatePlan | InsertPlan:
     """Inspect eligible bounds and saved progress without creating a replica."""
     return _run(
         source, target, policy, job_id, source_id, as_of, replay, rebootstrap, True
@@ -253,8 +235,10 @@ def sync_table(
     replay: date | None = None,
     rebootstrap: bool = False,
     seed_batch_days: int = 1,
-) -> RefreshResult:
-    """Refresh one snapshot. Group 1–32 seed dates per commit, then one per refresh.
+) -> RefreshResult | InsertResult:
+    """Refresh one snapshot. Insert-only runs commit the entire ID interval once.
+
+    ByDate can group 1–32 seed dates per commit, then one per refresh.
 
     Supply as_of only for controlled test clocks. A failed seed group is retried
     as a whole. Changing the group size never invalidates committed progress.

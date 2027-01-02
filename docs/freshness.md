@@ -48,3 +48,13 @@ Each scale uses a fresh PostgreSQL 17 container and the same 730-day distributio
 After one discarded warm-up pair, the harness alternates which operation runs first for five timed pairs. It compares a new full bulk copy against an unchanged eight-date refresh with persisted checkpoints. Each replica is verified outside timing. The JSON lines include elapsed milliseconds per pair, logical blocks from separate warm EXPLAIN runs, seed costs, and the number of pairs won by refresh. These elapsed times exclude the initial seeding cost. For a short-lived replica, include that cost when evaluating the overall savings.
 
 The final record brackets the last size where full copy wins or ties on median time and the next tested size where refresh wins and keeps winning. If one endpoint is missing, the output reports only the measured bound. Check individual pairs for noise and repeat near that interval. A different date distribution, network, storage or change rate can shift the result.
+
+## Measure edits across dates
+
+Run `uv run --locked python -m tests.integration.update_load --scale 100 --repeats 3` or put `[updates]` in a new PR title. This measures the mutable AccountHistory mapping. Insert-only event replication deliberately preserves prior amounts.
+
+Each repeat starts with a fresh PostgreSQL container, 730 dates and two seeded DuckDB files. At scale 100 the fixture has 110,858 rows. Five successive phases increment amounts by one cent for today's rows, the last eight dates, one recurring account on every populated date, even IDs, and finally all rows. Changes accumulate. Each phase advances the supplied clock by 15 minutes on the same UTC day.
+
+The harness rotates execution order across repeats. It compares a new full bulk copy, checking all 730 dates every time, and checking eight recent dates. The full copy has no indexes or checkpoint work. Both refresh policies compare saved source hashes and upsert every surviving row of each changed date they examine. Complete date checks incur 730 commits, even when only one date changes. Counts of stale rows include earlier unresolved corrections. A separate exact comparison verifies destination rows and expected omissions outside the timed section.
+
+The JSON output gives per-repeat and median elapsed milliseconds, data-query logical blocks from separate warm plan replays, rows written and stale rows. For scattered updates compare changed rows with rows written. A low elapsed time paired with many stale rows is useful only if that delay is acceptable.
